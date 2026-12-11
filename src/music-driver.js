@@ -200,23 +200,33 @@ export async function runMusicGeneration(spec) {
     if (cfg.autoDismissModals) await dismissModals(conn.page);
     await human.idleWander(conn.page);
 
-    if (instrumental) {
-      await toggleInstrumental(conn.page, true, human);
+    const inCompose = !spec.agentMode ? await openComposePanel(conn.page, human) : false;
+
+    if (inCompose) {
+      await toggleInstrumental(conn.page, Boolean(instrumental), human);
+      if (!instrumental) {
+        await fillLyricsBox(conn.page, lyrics || '', customSelectors, human, { clearIfEmpty: true });
+      }
     }
 
     if (model?.uiLabels?.length) {
       await selectMusicModel(conn.page, model, human);
     }
 
-    if (lyrics && String(lyrics).trim()) {
-      await fillLyricsBox(conn.page, String(lyrics).trim(), customSelectors, human);
-    }
-
     if (spec.refFiles?.length > 0) {
       await uploadMusicReference(conn.page, spec.refFiles);
     }
 
-    await fillMusicPromptBox(conn.page, prompt, customSelectors, human);
+    if (inCompose) {
+      await fillMusicPromptBox(conn.page, prompt, customSelectors, human, { useCompose: true });
+    } else {
+      const chatParts = [prompt];
+      if (instrumental) chatParts.push('Instrumental only, no vocals.');
+      if (lyrics && String(lyrics).trim()) chatParts.push(`Lyrics:\n${String(lyrics).trim()}`);
+      await fillMusicPromptBox(conn.page, chatParts.join('\n\n'), customSelectors, human, {
+        useCompose: false
+      });
+    }
 
     const liveCost = await readLiveMusicCredits(conn.page);
     if (liveCost !== null && liveCost > 0 && !spec.confirmCredits) {
@@ -255,7 +265,7 @@ export async function runMusicGeneration(spec) {
     conn.page.on('response', responseHandler);
     onProgress(`Müzik üretimi başlatılıyor (${model?.displayName || modelId}, ~${duration}sn)...`);
     clickedAt = Date.now();
-    await clickMusicGenerate(conn.page, customSelectors, human);
+    await clickMusicGenerate(conn.page, customSelectors, human, { useCompose: inCompose });
 
     const timeoutMs = cfg.musicTimeoutMs || 240_000;
     const deadline = Date.now() + timeoutMs;
@@ -410,15 +420,35 @@ async function waitForMusicSession(page, maxWaitMs = 12_000, autoDismiss = true)
   return last;
 }
 
+async function openComposePanel(page, human) {
+  const soundBox = page.locator('textarea[aria-label="Sound description"]').first();
+  if (await soundBox.isVisible().catch(() => false)) {
+    return true;
+  }
+
+  const composeBtn = page
+    .locator('button[aria-label*="Toggle compose panel" i], button:has-text("Compose")')
+    .first();
+  if (!(await composeBtn.isVisible().catch(() => false))) {
+    return false;
+  }
+
+  await human.clickLocator(page, composeBtn).catch(() => {});
+  await soundBox.waitFor({ state: 'visible', timeout: 4000 }).catch(() => {});
+  return await soundBox.isVisible().catch(() => false);
+}
+
 async function toggleInstrumental(page, enabled, human) {
   const toggle = page
     .locator(
-      'button[role="switch"][aria-label*="instrumental" i], button[role="switch"][aria-label*="enstrümantal" i], button:has-text("Instrumental"), button:has-text("Enstrümantal")'
+      'button[aria-label="Toggle instrumental mode"], button[role="switch"][aria-label*="instrumental" i], button[role="switch"][aria-label*="enstrümantal" i], button:has-text("Instrumental"), button:has-text("Enstrümantal")'
     )
     .first();
   if (await toggle.isVisible().catch(() => false)) {
+    const pressed = (await toggle.getAttribute('aria-pressed')) === 'true';
     const checked = (await toggle.getAttribute('aria-checked')) === 'true';
-    if (checked !== Boolean(enabled)) {
+    const current = pressed || checked;
+    if (current !== Boolean(enabled)) {
       await human.clickLocator(page, toggle).catch(() => {});
       await human.pause(180, 350);
     }
@@ -447,9 +477,10 @@ async function selectMusicModel(page, model, human) {
   }
 }
 
-async function fillLyricsBox(page, lyrics, customSelectors, human) {
+async function fillLyricsBox(page, lyrics, customSelectors, human, { clearIfEmpty = false } = {}) {
   const candidates = [
     customSelectors.lyricsSelector,
+    'textarea[aria-label="Lyrics"]',
     'textarea[placeholder*="lyric" i]',
     'textarea[placeholder*="söz" i]',
     '[role="textbox"][aria-label*="lyric" i]'
@@ -457,7 +488,18 @@ async function fillLyricsBox(page, lyrics, customSelectors, human) {
   for (const sel of candidates) {
     const loc = page.locator(sel).first();
     if (await loc.isVisible().catch(() => false)) {
-      await human.typeText(page, loc, lyrics);
+      const text = String(lyrics || '').trim();
+      if (text) {
+        await human.typeText(page, loc, text);
+      } else if (clearIfEmpty) {
+        const cur = await loc.inputValue().catch(() => '');
+        if (cur && cur.trim()) {
+          await human.clickLocator(page, loc);
+          await page.keyboard.press('Control+A').catch(() => {});
+          await page.keyboard.press('Backspace').catch(() => {});
+          await human.pause(120, 240);
+        }
+      }
       return;
     }
   }
@@ -479,19 +521,27 @@ async function uploadMusicReference(page, files) {
   }
 }
 
-async function fillMusicPromptBox(page, text, customSelectors, human) {
-  const candidates = [
-    customSelectors.promptSelector,
-    'textarea[aria-label="Chat message"]',
-    'textarea[placeholder*="Ask Producer" i]',
-    'textarea[placeholder*="Şarkını anlat" i]',
-    'textarea[placeholder*="describe" i]',
-    'textarea[placeholder*="music" i]',
-    'textarea[placeholder*="song" i]',
-    'textarea[placeholder*="müzik" i]',
-    'div[role="textbox"]',
-    'textarea'
-  ].filter(Boolean);
+async function fillMusicPromptBox(page, text, customSelectors, human, { useCompose = false } = {}) {
+  const candidates = useCompose
+    ? [
+        customSelectors.soundSelector,
+        'textarea[aria-label="Sound description"]',
+        customSelectors.promptSelector,
+        'textarea[aria-label="Chat message"]',
+        'textarea[placeholder*="Ask Producer" i]'
+      ].filter(Boolean)
+    : [
+        customSelectors.promptSelector,
+        'textarea[aria-label="Chat message"]',
+        'textarea[placeholder*="Ask Producer" i]',
+        'textarea[placeholder*="Şarkını anlat" i]',
+        'textarea[placeholder*="describe" i]',
+        'textarea[placeholder*="music" i]',
+        'textarea[placeholder*="song" i]',
+        'textarea[placeholder*="müzik" i]',
+        'div[role="textbox"]',
+        'textarea'
+      ].filter(Boolean);
 
   for (const sel of candidates) {
     const loc = page.locator(sel).first();
@@ -516,7 +566,7 @@ async function readLiveMusicCredits(page) {
   });
 }
 
-async function clickMusicGenerate(page, customSelectors, human) {
+async function clickMusicGenerate(page, customSelectors, human, { useCompose = false } = {}) {
   if (customSelectors.generateSelector) {
     const custom = page.locator(customSelectors.generateSelector).first();
     if (await custom.isVisible().catch(() => false)) {
@@ -524,11 +574,15 @@ async function clickMusicGenerate(page, customSelectors, human) {
       return;
     }
   }
-  const btn = page
-    .locator(
-      'button[aria-label="Send message"], button[aria-label*="Send" i], button[aria-label*="Gönder" i], button[aria-label*="Generate" i], button[aria-label*="Oluştur" i], button:has-text("Generate"), button:has-text("Create")'
-    )
-    .first();
+  const btn = useCompose
+    ? page
+        .locator('button:has-text("Generate"), button:has-text("Oluştur"), button[aria-label="Send message"]')
+        .last()
+    : page
+        .locator(
+          'button[aria-label="Send message"], button[aria-label*="Send" i], button[aria-label*="Gönder" i], button[aria-label*="Generate" i], button[aria-label*="Oluştur" i], button:has-text("Generate"), button:has-text("Create")'
+        )
+        .first();
   if (await btn.isVisible().catch(() => false)) {
     await human.clickLocator(page, btn);
     return;
