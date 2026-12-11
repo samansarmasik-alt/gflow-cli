@@ -69,7 +69,7 @@ export async function launchManagedChrome({ url = null, port = null, headless = 
 
   const existing = await isCdpAlive(cdpPort);
   if (existing) {
-    const existingIsHeadless = /HeadlessChrome/i.test(existing['User-Agent'] || '');
+    const existingIsHeadless = isCdpProcessHeadless(cdpPort, existing);
     // Eğer kullanıcı --headed (görünür) istedi ama mevcut Chrome headless ise yeniden başlat
     if (!runHeadless && existingIsHeadless) {
       await closeExistingCdpBrowser(cdpPort);
@@ -154,7 +154,7 @@ export async function connectToStudioPage({
   const wantVisible = headless === false || (headless === null && cfg.headless === false);
 
   let alive = await isCdpAlive(cdpPort);
-  const aliveIsHeadless = Boolean(alive && /HeadlessChrome/i.test(alive['User-Agent'] || ''));
+  const aliveIsHeadless = Boolean(alive && isCdpProcessHeadless(cdpPort, alive));
 
   if (!alive) {
     if (!autoLaunch) {
@@ -219,6 +219,27 @@ async function bringPageToFront(context, page) {
   } catch {
     // ignore
   }
+}
+
+function isCdpProcessHeadless(port, versionInfo) {
+  if (/HeadlessChrome/i.test(versionInfo?.['User-Agent'] || '')) return true;
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-Command',
+          `Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*remote-debugging-port=${port}*' -and $_.CommandLine -like '*--headless*' } | Select-Object -First 1 -ExpandProperty ProcessId`
+        ],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }
+      ).trim();
+      return Boolean(out);
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 async function closeExistingCdpBrowser(port) {
