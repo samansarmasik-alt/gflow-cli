@@ -5,8 +5,8 @@ import path from 'node:path';
 export const DEFAULT_CONFIG = {
   flowUrl: 'https://flow.google.com',
   fallbackUrls: ['https://labs.google/fx/tools/flow'],
-  musicUrl: 'https://flowmusic.google',
-  musicFallbackUrls: ['https://labs.google/fx/tools/music-fx'],
+  musicUrl: 'https://www.flowmusic.app',
+  musicFallbackUrls: ['https://flowmusic.google', 'https://labs.google/fx/tools/music-fx'],
   cdpPort: 9222,
   chromePath: null, // auto-detected if null
   headless: true, // varsayılan arka planda görünmez; --headed ile görünür açılır

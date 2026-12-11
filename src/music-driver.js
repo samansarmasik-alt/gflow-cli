@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { connectToStudioPage } from './browser.js';
+import { connectToStudioPage, launchManagedChrome } from './browser.js';
 import { ensureDirs, loadConfig } from './config.js';
 import { dismissModals, isMockMode } from './flow-driver.js';
 import { createHumanizer } from './humanizer.js';
@@ -19,6 +19,41 @@ function loadMusicSelectors() {
     return JSON.parse(fs.readFileSync(musicSelectorsFile, 'utf8'));
   } catch {
     return {};
+  }
+}
+
+export async function loginMusicFlow({ timeoutMs = 180_000 } = {}) {
+  const cfg = loadConfig();
+  if (isMockMode()) {
+    return {
+      authenticated: true,
+      email: 'mock-user@example.com',
+      credits: 1000,
+      url: cfg.musicUrl,
+      studio: 'music',
+      mock: true
+    };
+  }
+
+  await launchManagedChrome({ url: cfg.musicUrl, port: cfg.cdpPort, headless: false });
+  const conn = await connectToStudioPage({
+    studio: 'music',
+    autoLaunch: false,
+    targetUrl: cfg.musicUrl,
+    headless: false
+  });
+
+  try {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await dismissModals(conn.page);
+      const status = await inspectMusicSession(conn.page);
+      if (status.authenticated) return status;
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+    return await inspectMusicSession(conn.page);
+  } finally {
+    await conn.disconnect();
   }
 }
 
@@ -153,7 +188,7 @@ export async function runMusicGeneration(spec) {
     const session = await waitForMusicSession(conn.page, 12_000, cfg.autoDismissModals);
     if (!session.authenticated) {
       const err = new Error(
-        'Google hesabıyla oturum açılmamış. Önce `gflow auth login` çalıştırın.'
+        'Flow Music Studio (flowmusic.app) oturumu açık değil. `gflow auth login --studio music` çalıştırıp "Google ile devam et" ile giriş yapın.'
       );
       err.code = 'AUTH_REQUIRED';
       throw err;
@@ -175,6 +210,10 @@ export async function runMusicGeneration(spec) {
 
     if (lyrics && String(lyrics).trim()) {
       await fillLyricsBox(conn.page, String(lyrics).trim(), customSelectors, human);
+    }
+
+    if (spec.refFiles?.length > 0) {
+      await uploadMusicReference(conn.page, spec.refFiles);
     }
 
     await fillMusicPromptBox(conn.page, prompt, customSelectors, human);
@@ -309,7 +348,7 @@ async function inspectMusicSession(page) {
   const info = await page.evaluate(() => {
     const bodyText = document.body?.innerText || '';
     const signInButtons = [...document.querySelectorAll('a, button')].filter((el) =>
-      /^(sign in|giriş yap|oturum aç|get started)$/i.test(
+      /^(sign in|sign up|log in|giriş yap|kaydol|oturum aç|google ile devam et|continue with google)$/i.test(
         (el.innerText || el.getAttribute('aria-label') || '').trim()
       )
     );
@@ -337,11 +376,13 @@ async function inspectMusicSession(page) {
       document.querySelector('[role="textbox"], textarea, [contenteditable="true"]')
     );
 
+    // flowmusic.app landing sayfasında giriş yapılmadan da Chat message textarea'sı var;
+    // Giriş yap / Kaydol / Google ile devam et butonları görünüyorsa oturum kapalıdır.
     return {
       email,
       credits,
       hasPromptBox,
-      hasSignInButton: signInButtons.length > 0 && !email && !hasPromptBox
+      hasSignInButton: signInButtons.length > 0 && !email
     };
   });
 
@@ -420,9 +461,27 @@ async function fillLyricsBox(page, lyrics, customSelectors, human) {
   }
 }
 
+async function uploadMusicReference(page, files) {
+  if (!files || files.length === 0) return;
+  const audioInput = page.locator('input[aria-label="Upload audio file"]').first();
+  const imageInput = page.locator('input[aria-label="Upload image file"]').first();
+  const audioFiles = files.filter((f) => /\.(mp3|wav|m4a|ogg|flac|aac|webm)$/i.test(f));
+  const imageFiles = files.filter((f) => !/\.(mp3|wav|m4a|ogg|flac|aac|webm)$/i.test(f));
+  if (audioFiles.length > 0 && (await audioInput.count()) > 0) {
+    await audioInput.setInputFiles(audioFiles);
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+  if (imageFiles.length > 0 && (await imageInput.count()) > 0) {
+    await imageInput.setInputFiles(imageFiles);
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+}
+
 async function fillMusicPromptBox(page, text, customSelectors, human) {
   const candidates = [
     customSelectors.promptSelector,
+    'textarea[aria-label="Chat message"]',
+    'textarea[placeholder*="Şarkını anlat" i]',
     'textarea[placeholder*="describe" i]',
     'textarea[placeholder*="music" i]',
     'textarea[placeholder*="song" i]',
@@ -463,8 +522,10 @@ async function clickMusicGenerate(page, customSelectors, human) {
     }
   }
   const btn = page
-    .locator('button[aria-label*="Generate" i], button[aria-label*="Oluştur" i], button:has-text("Generate"), button:has-text("Create")')
-    .last();
+    .locator(
+      'button[aria-label="Send message"], button[aria-label*="Send" i], button[aria-label*="Gönder" i], button[aria-label*="Generate" i], button[aria-label*="Oluştur" i], button:has-text("Generate"), button:has-text("Create")'
+    )
+    .first();
   if (await btn.isVisible().catch(() => false)) {
     await human.clickLocator(page, btn);
     return;

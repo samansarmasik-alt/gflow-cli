@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { connectToStudioPage } from '../browser.js';
 import { getPaths, loadConfig } from '../config.js';
 import { getSessionStatus, loginFlow } from '../flow-driver.js';
-import { getMusicSessionStatus } from '../music-driver.js';
+import { getMusicSessionStatus, loginMusicFlow } from '../music-driver.js';
 import { c, EXIT_CODES, printError, printJson } from '../output.js';
 
 export function registerAuthCommands(program) {
@@ -24,15 +24,19 @@ export function registerAuthCommands(program) {
               `  Açılan pencerede Gmail hesabınızla giriş yapın. Giriş tamamlanınca her iki stüdyo da otomatik hazırlanacak.\n`
           );
         }
-        const status = await loginFlow({ timeoutMs: Number(opts.timeout) * 1000 });
+        const timeoutMs = Number(opts.timeout) * 1000;
+        let status;
         let musicStatus = null;
-        if (status.authenticated && opts.studio !== 'flow') {
-          try {
-            const musicConn = await connectToStudioPage({ studio: 'music', autoLaunch: false });
-            await musicConn.disconnect();
+        if (opts.studio === 'music') {
+          musicStatus = await loginMusicFlow({ timeoutMs });
+          status = musicStatus;
+        } else {
+          status = await loginFlow({ timeoutMs });
+          if (status.authenticated && opts.studio !== 'flow') {
             musicStatus = await getMusicSessionStatus().catch(() => null);
-          } catch {
-            // ignore warm-up failure
+            if (!musicStatus?.authenticated) {
+              musicStatus = await loginMusicFlow({ timeoutMs }).catch(() => null);
+            }
           }
         }
         if (opts.json) {

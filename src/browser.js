@@ -149,7 +149,7 @@ export async function connectToStudioPage({
   const studioUrl = targetUrl || defaultUrl;
   const matchRe =
     studio === 'music'
-      ? /flowmusic\.google|labs\.google\/fx\/tools\/music/i
+      ? /flowmusic\.(app|google)|labs\.google\/fx\/tools\/music/i
       : /labs\.google\/fx\/tools\/flow|flow\.google/i;
   const wantVisible = headless === false || (headless === null && cfg.headless === false);
 
@@ -177,7 +177,7 @@ export async function connectToStudioPage({
     // Eğer başka bir stüdyo sekmesi zaten açıksa onu ezme; yeni sekme aç
     const hasOtherStudioTab = context
       .pages()
-      .some((p) => /flow\.google|flowmusic\.google|labs\.google/i.test(p.url()));
+      .some((p) => /flow\.google|flowmusic\.(app|google)|labs\.google/i.test(p.url()));
     page = hasOtherStudioTab ? await context.newPage() : context.pages()[0] || (await context.newPage());
     await page.goto(studioUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
   }
