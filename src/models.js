@@ -10,6 +10,7 @@ export const VIDEO_ASPECT_RATIOS = ['16:9', '9:16', '1:1'];
 
 export const IMAGE_QUALITIES = ['low', 'standard', 'medium', 'high', '1k', '2k', '4k'];
 export const VIDEO_QUALITIES = ['360p', '720p', '1080p', '4k'];
+export const MUSIC_QUALITIES = ['standard', 'high'];
 
 export const MODEL_CATALOG = {
   // --- IMAGE MODELS ---
@@ -122,6 +123,50 @@ export const MODEL_CATALOG = {
     maxCount: 4,
     supportsAudio: true,
     notes: 'Süre bazlı kredi (360p: 1 kredi/sn, 720p: 3 kredi/sn).'
+  },
+
+  // --- MUSIC MODELS ---
+  'lyria-3.5': {
+    id: 'lyria-3.5',
+    displayName: 'Lyria 3.5',
+    aliases: ['lyria', 'lyria3.5', 'lyria3', 'music', 'auto'],
+    type: 'music',
+    uiLabels: ['Lyria 3.5', 'Lyria 3', 'Lyria'],
+    baseCredits: 0,
+    qualityMultiplier: { standard: 0, high: 0 },
+    durations: [30, 60, 120, 180],
+    maxCount: 4,
+    supportsLyrics: true,
+    supportsInstrumental: true,
+    notes: 'Google Flow Music tam şarkı / enstrümantal üretim modeli (0 kredi / ücretsiz).'
+  },
+  'lyria-3-clip': {
+    id: 'lyria-3-clip',
+    displayName: 'Lyria 3 Clip',
+    aliases: ['clip', 'lyria-clip', 'loop'],
+    type: 'music',
+    uiLabels: ['Lyria 3 Clip', 'MusicFX', 'Clip'],
+    baseCredits: 0,
+    qualityMultiplier: { standard: 0, high: 0 },
+    durations: [30],
+    maxCount: 4,
+    supportsLyrics: true,
+    supportsInstrumental: true,
+    notes: '30 saniyelik hızlı loop ve konsept müzik klibi (0 kredi / ücretsiz).'
+  },
+  'lyria-3-pro': {
+    id: 'lyria-3-pro',
+    displayName: 'Lyria 3 Pro',
+    aliases: ['lyria-pro', 'music-pro'],
+    type: 'music',
+    uiLabels: ['Lyria 3 Pro', 'Lyria Pro'],
+    baseCredits: 5,
+    qualityMultiplier: { standard: 5, high: 10 },
+    durations: [60, 120, 180],
+    maxCount: 4,
+    supportsLyrics: true,
+    supportsInstrumental: true,
+    notes: 'Yüksek stüdyo kalitesi Lyria Pro modeli (~5-10 kredi).'
   }
 };
 
@@ -147,6 +192,7 @@ export function listModels(type = null) {
 }
 
 export function normalizeAspectRatio(aspect, type) {
+  if (type === 'music') return 'audio';
   const allowed = type === 'video' ? VIDEO_ASPECT_RATIOS : IMAGE_ASPECT_RATIOS;
   const cleaned = String(aspect || (type === 'video' ? '16:9' : '16:9'))
     .trim()
@@ -177,8 +223,11 @@ export function normalizeAspectRatio(aspect, type) {
 }
 
 export function normalizeQuality(quality, type) {
-  const allowed = type === 'video' ? VIDEO_QUALITIES : IMAGE_QUALITIES;
-  const cleaned = String(quality || (type === 'video' ? '720p' : 'standard'))
+  const allowed =
+    type === 'video' ? VIDEO_QUALITIES : type === 'music' ? MUSIC_QUALITIES : IMAGE_QUALITIES;
+  const cleaned = String(
+    quality || (type === 'video' ? '720p' : 'standard')
+  )
     .trim()
     .toLowerCase();
 
@@ -203,7 +252,7 @@ export function estimateCredits({ type, modelId, quality, count = 1, duration = 
   let perItem = 0;
   let formula = '';
 
-  if (type === 'image') {
+  if (type === 'image' || type === 'music') {
     const qCost = model.qualityMultiplier?.[safeQuality] ?? model.baseCredits;
     perItem = qCost;
     formula = perItem === 0
@@ -227,7 +276,7 @@ export function estimateCredits({ type, modelId, quality, count = 1, duration = 
     type,
     quality: safeQuality,
     count: safeCount,
-    duration: type === 'video' ? safeDuration : null,
+    duration: type === 'video' || type === 'music' ? safeDuration : null,
     creditsPerItem: perItem,
     estimatedTotalCredits: total,
     isFree: total === 0,

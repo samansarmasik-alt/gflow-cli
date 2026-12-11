@@ -11,6 +11,7 @@ import {
 } from '../catalog.js';
 import { ensureDirs, loadConfig, parseDurationMs } from '../config.js';
 import { getSessionStatus, isMockMode, runGeneration } from '../flow-driver.js';
+import { runMusicGeneration } from '../music-driver.js';
 import {
   estimateCredits,
   normalizeAspectRatio,
@@ -49,13 +50,31 @@ export async function executeGeneration(type, rawOpts, { silent = false } = {}) 
     opts = applyPresetToOptions(opts, preset);
   }
 
+  // Şarkı sözü dosyasından okuma (--lyrics-file)
+  if (opts.lyricsFile) {
+    const lFile = path.resolve(opts.lyricsFile);
+    if (!fs.existsSync(lFile)) {
+      const msg = `Şarkı sözü dosyası bulunamadı: ${lFile}`;
+      if (!silent) printError(msg, { json: opts.json, exitCode: EXIT_CODES.NOT_FOUND });
+      return { ok: false, code: 'NOT_FOUND', error: msg };
+    }
+    const fileLyrics = fs.readFileSync(lFile, 'utf8').trim();
+    opts.lyrics = opts.lyrics ? `${fileLyrics}\n${opts.lyrics}` : fileLyrics;
+  }
+
   if (!opts.prompt || !String(opts.prompt).trim()) {
     const msg = 'Prompt boş olamaz. `-p "..."` veya `--prompt-file <dosya>` verin.';
     if (!silent) printError(msg, { json: opts.json });
     return { ok: false, code: 'ERROR', error: msg };
   }
 
-  const rawModel = opts.model || (type === 'video' ? cfg.defaultVideoModel : cfg.defaultImageModel);
+  const rawModel =
+    opts.model ||
+    (type === 'video'
+      ? cfg.defaultVideoModel
+      : type === 'music'
+        ? cfg.defaultMusicModel
+        : cfg.defaultImageModel);
   const model = resolveModel(rawModel, type);
   if (!model) {
     return printError(
@@ -72,7 +91,12 @@ export async function executeGeneration(type, rawOpts, { silent = false } = {}) 
       type
     );
     quality = normalizeQuality(
-      opts.quality || (type === 'video' ? cfg.defaultVideoQuality : cfg.defaultImageQuality),
+      opts.quality ||
+        (type === 'video'
+          ? cfg.defaultVideoQuality
+          : type === 'music'
+            ? cfg.defaultMusicQuality
+            : cfg.defaultImageQuality),
       type
     );
   } catch (err) {
@@ -86,9 +110,19 @@ export async function executeGeneration(type, rawOpts, { silent = false } = {}) 
     });
   }
 
-  const duration = type === 'video' ? Number(opts.duration ?? cfg.defaultVideoDuration) : null;
+  const duration =
+    type === 'video'
+      ? Number(opts.duration ?? cfg.defaultVideoDuration)
+      : type === 'music'
+        ? Number(opts.duration ?? cfg.defaultMusicDuration)
+        : null;
   if (type === 'video' && (!Number.isFinite(duration) || duration < 1 || duration > 15)) {
     return printError('Video süresi (--duration) 1 ile 15 saniye arasında olmalıdır.', {
+      json: opts.json
+    });
+  }
+  if (type === 'music' && (!Number.isFinite(duration) || duration < 5 || duration > 300)) {
+    return printError('Müzik süresi (--duration) 5 ile 300 saniye arasında olmalıdır.', {
       json: opts.json
     });
   }
@@ -250,10 +284,12 @@ export async function executeGeneration(type, rawOpts, { silent = false } = {}) 
     ? path.resolve(opts.out)
     : type === 'video'
       ? paths.videosDir
-      : paths.imagesDir;
+      : type === 'music'
+        ? paths.musicDir
+        : paths.imagesDir;
 
   // ID'leri önceden ayır ki dosya adları ve katalog ID'leri birebir eşleşsin
-  const idPrefix = type === 'video' ? 'vid' : 'img';
+  const idPrefix = type === 'video' ? 'vid' : type === 'music' ? 'mus' : 'img';
   const preAllocatedIds = Array.from({ length: count }, () => nextId(idPrefix));
 
   const maxRetries = Math.max(0, Number(opts.retries ?? 1) || 0);
@@ -262,10 +298,13 @@ export async function executeGeneration(type, rawOpts, { silent = false } = {}) 
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      result = await runGeneration({
+      const genRunner = type === 'music' ? runMusicGeneration : runGeneration;
+      result = await genRunner({
         type,
         prompt: plan.prompt,
         negativePrompt: plan.negativePrompt,
+        lyrics: opts.lyrics || null,
+        instrumental: Boolean(opts.instrumental),
         modelId: model.id,
         aspectRatio,
         quality,
@@ -364,7 +403,9 @@ export async function executeGeneration(type, rawOpts, { silent = false } = {}) 
         tags: plan.tags,
         notes: opts.note || null,
         sourceUrl: f.sourceUrl,
-        expiresAt
+        expiresAt,
+        lyrics: opts.lyrics || null,
+        instrumental: Boolean(opts.instrumental)
       });
 
       if (opts.writeMeta && saved?.filePath) {
@@ -406,7 +447,7 @@ export async function executeGeneration(type, rawOpts, { silent = false } = {}) 
         printJson(outPayload);
       } else {
         process.stdout.write(
-          `${c('green', '✓')} ${savedAssets.length} ${type === 'video' ? 'video' : 'fotoğraf'} üretildi ` +
+          `${c('green', '✓')} ${savedAssets.length} ${type === 'video' ? 'video' : type === 'music' ? 'müzik' : 'fotoğraf'} üretildi ` +
             `(${c('cyan', job.id)} | Harcanan: ${c('yellow', `${result.creditsSpent} kredi`)}` +
             (result.remainingCredits !== null && result.remainingCredits !== undefined
               ? ` | Kalan: ${c('cyan', result.remainingCredits)}`
@@ -522,6 +563,41 @@ export function registerGenerateCommands(program) {
     });
 
   program
+    .command('music')
+    .alias('mus')
+    .description('Google Flow Music Studio (Lyria) ile müzik/şarkı üretir')
+    .option('-p, --prompt <text>', 'Müzik türü, tempo, enstrüman ve atmosfer açıklaması')
+    .option('--prompt-file <path>', 'Promptu metin/markdown dosyasından oku')
+    .option('--lyrics <text>', 'Şarkı sözleri (vokalli şarkılar için)')
+    .option('--lyrics-file <path>', 'Şarkı sözlerini dosyadan oku')
+    .option('--instrumental', 'Sözsüz enstrümantal mod')
+    .option('--preset <name>', 'Hazır veya özel müzik preseti (lofi-beats, synthwave, cinematic-score vb.)')
+    .option('-m, --model <model>', 'Model (lyria-3.5, lyria-3-clip, lyria-3-pro)')
+    .option('-q, --quality <quality>', 'Kalite (standard, high)')
+    .option('-d, --duration <seconds>', 'Süre (saniye: 5-300)')
+    .option('-n, --count <number>', 'Üretilecek parça sayısı (1-4)', '1')
+    .option('--ref <pathOrId...>', 'Referans ses/görsel dosya yolu veya ID')
+    .option('--project <name>', 'Proje etiketi')
+    .option('--tag <tags>', 'Virgülle ayrılmış etiketler')
+    .option('--note <text>', 'Katalog notu')
+    .option('-o, --out <dir>', 'Özel çıktı klasörü')
+    .option('--ttl <duration>', 'Taşınmadığı sürece otomatik silinme süresi (örn: 24h, 7d)')
+    .option('--dedupe', 'Aynı prompt+ayar zaten üretildiyse cache dön')
+    .option('--retries <n>', 'Geçici hatalarda yeniden deneme sayısı', '1')
+    .option('--write-meta', 'Dosyanın yanına .meta.json metadata dosyası yaz')
+    .option('--human-seed <seed>', 'İnsansı fare/klavye hareketleri için seed')
+    .option('--no-humanize', 'İnsansı fare/klavye hareketlerini kapat')
+    .option('--headed', 'Tarayıcıyı görünür pencerede aç (varsayılan headless)')
+    .option('--visible', '--headed ile aynı')
+    .option('--dry-run', 'Üretim yapmadan maliyet ve planı göster')
+    .option('--confirm-credits', 'Ücretli müzik modelleri (örn: lyria-3-pro) için açık onay')
+    .option('--mock', 'Offline test/mock modunda çalıştır')
+    .option('--json', 'JSON çıktı ver')
+    .action(async (opts) => {
+      await executeGeneration('music', opts);
+    });
+
+  program
     .command('remix <id>')
     .description('Mevcut bir ID (img_XXXX / vid_XXXX) ayarlarını miras alıp yeni varyasyon üretir')
     .option('-p, --prompt <text>', 'Yeni prompt (boş bırakılırsa orijinal prompt kullanılır)')
@@ -570,6 +646,8 @@ export function registerGenerateCommands(program) {
         quality: opts.quality || parent.quality,
         count: opts.count ?? 1,
         duration: parent.duration,
+        lyrics: parent.lyrics,
+        instrumental: parent.instrumental,
         ref: opts.useAsRef ? [parent.id] : [],
         parentId: parent.id,
         project: opts.project ?? parent.project,

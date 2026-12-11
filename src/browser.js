@@ -137,10 +137,20 @@ export async function launchManagedChrome({ url = null, port = null, headless = 
   );
 }
 
-export async function connectToFlowPage({ autoLaunch = true, targetUrl = null, headless = null } = {}) {
+export async function connectToStudioPage({
+  studio = 'flow',
+  autoLaunch = true,
+  targetUrl = null,
+  headless = null
+} = {}) {
   const cfg = loadConfig();
   const cdpPort = cfg.cdpPort || 9222;
-  const flowUrl = targetUrl || cfg.flowUrl;
+  const defaultUrl = studio === 'music' ? cfg.musicUrl : cfg.flowUrl;
+  const studioUrl = targetUrl || defaultUrl;
+  const matchRe =
+    studio === 'music'
+      ? /flowmusic\.google|labs\.google\/fx\/tools\/music/i
+      : /labs\.google\/fx\/tools\/flow|flow\.google/i;
   const wantVisible = headless === false || (headless === null && cfg.headless === false);
 
   let alive = await isCdpAlive(cdpPort);
@@ -152,22 +162,24 @@ export async function connectToFlowPage({ autoLaunch = true, targetUrl = null, h
         `Chrome CDP (${cdpPort}) çalışmıyor. Önce \`gflow auth login\` komutunu çalıştırın.`
       );
     }
-    await launchManagedChrome({ url: flowUrl, port: cdpPort, headless });
+    await launchManagedChrome({ url: studioUrl, port: cdpPort, headless });
   } else if (wantVisible && aliveIsHeadless) {
     // Mevcut Chrome headless çalışıyorsa kapatıp görünür pencerede yeniden başlat
-    await launchManagedChrome({ url: flowUrl, port: cdpPort, headless: false });
+    await launchManagedChrome({ url: studioUrl, port: cdpPort, headless: false });
   }
 
   const browser = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`);
   const context = browser.contexts()[0] || (await browser.newContext());
 
-  let page = context
-    .pages()
-    .find((p) => /labs\.google\/fx\/tools\/flow|flow\.google/i.test(p.url()));
+  let page = context.pages().find((p) => matchRe.test(p.url()));
 
   if (!page) {
-    page = context.pages()[0] || (await context.newPage());
-    await page.goto(flowUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    // Eğer başka bir stüdyo sekmesi zaten açıksa onu ezme; yeni sekme aç
+    const hasOtherStudioTab = context
+      .pages()
+      .some((p) => /flow\.google|flowmusic\.google|labs\.google/i.test(p.url()));
+    page = hasOtherStudioTab ? await context.newPage() : context.pages()[0] || (await context.newPage());
+    await page.goto(studioUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
   }
 
   if (wantVisible) {
@@ -186,6 +198,10 @@ export async function connectToFlowPage({ autoLaunch = true, targetUrl = null, h
       }
     }
   };
+}
+
+export async function connectToFlowPage(opts = {}) {
+  return connectToStudioPage({ studio: 'flow', ...opts });
 }
 
 async function bringPageToFront(context, page) {

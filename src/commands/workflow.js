@@ -171,12 +171,15 @@ export function registerWorkflowCommands(program) {
           plans.push({ key, skipped: true, reason: 'resumed', previousAssets: lockState[key].assetIds });
           continue;
         }
-        const type = entry.type === 'video' ? 'video' : 'image';
+        const type = entry.type === 'video' ? 'video' : entry.type === 'music' ? 'music' : 'image';
         const dryRes = await executeGeneration(
           type,
           {
             prompt: entry.prompt,
             promptFile: entry.promptFile || entry.prompt_file,
+            lyrics: entry.lyrics,
+            lyricsFile: entry.lyricsFile || entry.lyrics_file,
+            instrumental: entry.instrumental,
             preset: entry.preset,
             negative: entry.negative,
             model: entry.model,
@@ -276,6 +279,9 @@ export function registerWorkflowCommands(program) {
           {
             prompt: entry.prompt,
             promptFile: entry.promptFile || entry.prompt_file,
+            lyrics: entry.lyrics,
+            lyricsFile: entry.lyricsFile || entry.lyrics_file,
+            instrumental: entry.instrumental,
             preset: entry.preset,
             negative: entry.negative,
             model: entry.model,

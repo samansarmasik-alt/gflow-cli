@@ -24,7 +24,7 @@ export function registerCatalogCommands(program) {
     .command('list')
     .alias('ls')
     .description('Üretilen fotoğraf ve videoları ID ve promptlarıyla listeler')
-    .option('-t, --type <type>', 'Tür filtresi (image | video)')
+    .option('-t, --type <type>', 'Tür filtresi (image | video | music)')
     .option('--project <name>', 'Proje filtresi')
     .option('-m, --model <model>', 'Model filtresi')
     .option('--tag <tag>', 'Etiket filtresi')
@@ -104,7 +104,7 @@ export function registerCatalogCommands(program) {
   program
     .command('search <query>')
     .description('Prompt, not, etiket, proje ve model içinde arama yapar')
-    .option('-t, --type <type>', 'Tür filtresi (image | video)')
+    .option('-t, --type <type>', 'Tür filtresi (image | video | music)')
     .option('-l, --limit <n>', 'Maksimum sonuç', '25')
     .option('--json', 'JSON çıktı ver')
     .action((query, opts) => {
@@ -195,7 +195,7 @@ export function registerCatalogCommands(program) {
     .description('Filtrelenen fotoğraf/videoları manifest.json ile birlikte hedef klasöre kopyalar')
     .requiredOption('-o, --out <dir>', 'Hedef klasör')
     .option('--project <name>', 'Proje filtresi')
-    .option('-t, --type <type>', 'Tür filtresi (image | video)')
+    .option('-t, --type <type>', 'Tür filtresi (image | video | music)')
     .option('--tag <tag>', 'Etiket filtresi')
     .option('--favorites', 'Sadece favoriler')
     .option('--json', 'JSON çıktı ver')
@@ -227,7 +227,7 @@ export function registerCatalogCommands(program) {
       }
       process.stdout.write(`${c('bold', 'gflow İstatistikleri')}\n`);
       process.stdout.write(
-        `  Toplam Kayıt : ${stats.totalAssets} (${stats.totalImages} fotoğraf, ${stats.totalVideos} video, ${stats.totalFavorites} favori)\n`
+        `  Toplam Kayıt : ${stats.totalAssets} (${stats.totalImages} fotoğraf, ${stats.totalVideos} video, ${stats.totalMusic || 0} müzik, ${stats.totalFavorites} favori)\n`
       );
       process.stdout.write(`  Harcanan Kredi: ${c('yellow', stats.totalCreditsSpent)}\n`);
       process.stdout.write(`  Disk Kullanımı: ${formatBytes(stats.totalBytes)}\n`);

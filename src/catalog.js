@@ -106,6 +106,12 @@ function migrate(db) {
   if (!cols.has('original_dir')) {
     db.exec('ALTER TABLE assets ADD COLUMN original_dir TEXT;');
   }
+  if (!cols.has('lyrics')) {
+    db.exec('ALTER TABLE assets ADD COLUMN lyrics TEXT;');
+  }
+  if (!cols.has('instrumental')) {
+    db.exec('ALTER TABLE assets ADD COLUMN instrumental INTEGER NOT NULL DEFAULT 0;');
+  }
 }
 
 export function nextId(prefix) {
@@ -160,7 +166,7 @@ export function createJob(job) {
 
 export function recordAsset(asset) {
   const db = getDb();
-  const prefix = asset.type === 'video' ? 'vid' : 'img';
+  const prefix = asset.type === 'video' ? 'vid' : asset.type === 'music' ? 'mus' : 'img';
   const id = asset.id || nextId(prefix);
   const createdAt = asset.createdAt || new Date().toISOString();
 
@@ -181,8 +187,8 @@ export function recordAsset(asset) {
       id, job_id, type, prompt, negative_prompt, model, aspect_ratio, quality,
       duration, seed, audio, credits_spent, account_email, file_path, file_size,
       mime_type, sha256, parent_id, ref_ids, project, tags, favorite, notes,
-      source_url, expires_at, original_dir, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      source_url, expires_at, original_dir, lyrics, instrumental, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     asset.jobId,
@@ -199,7 +205,7 @@ export function recordAsset(asset) {
     asset.accountEmail || null,
     asset.filePath,
     fileSize,
-    asset.mimeType || (asset.type === 'video' ? 'video/mp4' : 'image/png'),
+    asset.mimeType || (asset.type === 'video' ? 'video/mp4' : asset.type === 'music' ? 'audio/mpeg' : 'image/png'),
     sha256,
     asset.parentId || null,
     JSON.stringify(refIds),
@@ -210,6 +216,8 @@ export function recordAsset(asset) {
     asset.sourceUrl || null,
     asset.expiresAt || null,
     originalDir,
+    asset.lyrics || null,
+    asset.instrumental ? 1 : 0,
     createdAt
   );
 
@@ -246,6 +254,8 @@ function hydrateAsset(row) {
     sourceUrl: row.source_url,
     expiresAt: row.expires_at || null,
     originalDir: row.original_dir || null,
+    lyrics: row.lyrics || null,
+    instrumental: Boolean(row.instrumental),
     createdAt: row.created_at
   };
 }
@@ -411,7 +421,7 @@ export function deleteAsset(id, { deleteFile = false } = {}) {
 export function resolveFileOrAssetId(input) {
   if (!input) return null;
   const trimmed = String(input).trim();
-  if (/^(img|vid)_\d+$/i.test(trimmed)) {
+  if (/^(img|vid|mus)_\d+$/i.test(trimmed)) {
     const asset = getAsset(trimmed.toLowerCase());
     if (!asset) {
       throw new Error(`Katalogda "${trimmed}" ID'li kayıt bulunamadı.`);
@@ -436,6 +446,7 @@ export function getStats() {
         COUNT(*) as totalAssets,
         SUM(CASE WHEN type = 'image' THEN 1 ELSE 0 END) as totalImages,
         SUM(CASE WHEN type = 'video' THEN 1 ELSE 0 END) as totalVideos,
+        SUM(CASE WHEN type = 'music' THEN 1 ELSE 0 END) as totalMusic,
         COALESCE(SUM(credits_spent), 0) as totalCreditsSpent,
         COALESCE(SUM(file_size), 0) as totalBytes,
         SUM(CASE WHEN favorite = 1 THEN 1 ELSE 0 END) as totalFavorites
@@ -465,6 +476,7 @@ export function getStats() {
     totalAssets: totals.totalAssets || 0,
     totalImages: totals.totalImages || 0,
     totalVideos: totals.totalVideos || 0,
+    totalMusic: totals.totalMusic || 0,
     totalCreditsSpent: totals.totalCreditsSpent || 0,
     totalBytes: totals.totalBytes || 0,
     totalFavorites: totals.totalFavorites || 0,

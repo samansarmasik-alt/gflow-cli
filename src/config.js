@@ -5,6 +5,8 @@ import path from 'node:path';
 export const DEFAULT_CONFIG = {
   flowUrl: 'https://flow.google.com',
   fallbackUrls: ['https://labs.google/fx/tools/flow'],
+  musicUrl: 'https://flowmusic.google',
+  musicFallbackUrls: ['https://labs.google/fx/tools/music-fx'],
   cdpPort: 9222,
   chromePath: null, // auto-detected if null
   headless: true, // varsayılan arka planda görünmez; --headed ile görünür açılır
@@ -15,14 +17,18 @@ export const DEFAULT_CONFIG = {
   autoPruneAfterHours: 168, // 7 gün (sadece autoPruneEnabled=true ise uygulanır)
   defaultImageModel: 'nano-banana',
   defaultVideoModel: 'veo-3.1-lite',
+  defaultMusicModel: 'lyria-3.5',
   defaultImageAspect: '16:9',
   defaultVideoAspect: '16:9',
   defaultImageQuality: 'standard',
   defaultVideoQuality: '720p',
+  defaultMusicQuality: 'standard',
   defaultImageCount: 1,
   defaultVideoDuration: 5,
+  defaultMusicDuration: 60,
   generationTimeoutMs: 180_000,
   videoTimeoutMs: 360_000,
+  musicTimeoutMs: 240_000,
   autoDownload: true,
   outputDir: null // defaults to <home>/outputs
 };
@@ -46,17 +52,19 @@ export function getPaths() {
     dbFile: path.join(home, 'catalog.sqlite'),
     profileDir: path.join(home, 'chrome-profile'),
     selectorsFile: path.join(home, 'selectors.json'),
+    musicSelectorsFile: path.join(home, 'music-selectors.json'),
     presetsFile: path.join(home, 'presets.json'),
     outputRoot,
     imagesDir: path.join(outputRoot, 'images'),
     videosDir: path.join(outputRoot, 'videos'),
+    musicDir: path.join(outputRoot, 'music'),
     logsDir: path.join(home, 'logs')
   };
 }
 
 export function ensureDirs() {
   const p = getPaths();
-  for (const dir of [p.home, p.profileDir, p.outputRoot, p.imagesDir, p.videosDir, p.logsDir]) {
+  for (const dir of [p.home, p.profileDir, p.outputRoot, p.imagesDir, p.videosDir, p.musicDir, p.logsDir]) {
     fs.mkdirSync(dir, { recursive: true });
   }
   return p;

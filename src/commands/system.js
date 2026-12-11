@@ -3,11 +3,13 @@ import { findBrowserExecutable, isCdpAlive } from '../browser.js';
 import { getStats } from '../catalog.js';
 import { getPaths, loadConfig, setConfigKey } from '../config.js';
 import { calibrateFlowUi, getSessionStatus, scrapeLiveModels } from '../flow-driver.js';
+import { calibrateMusicUi } from '../music-driver.js';
 import {
   estimateCredits,
   IMAGE_ASPECT_RATIOS,
   IMAGE_QUALITIES,
   listModels,
+  MUSIC_QUALITIES,
   VIDEO_ASPECT_RATIOS,
   VIDEO_QUALITIES
 } from '../models.js';
@@ -17,7 +19,7 @@ export function registerSystemCommands(program) {
   program
     .command('models')
     .description('Desteklenen Google Flow fotoğraf ve video modellerini listeler')
-    .option('-t, --type <type>', 'Filtrele: image | video')
+    .option('-t, --type <type>', 'Filtrele: image | video | music')
     .option('--live', 'Açık Google Flow sekmesinden canlı model isimlerini de oku')
     .option('--json', 'JSON çıktı ver')
     .action(async (opts) => {
@@ -42,7 +44,7 @@ export function registerSystemCommands(program) {
           m.displayName,
           m.type,
           m.baseCredits === 0 ? c('green', '0 (ücretsiz)') : c('yellow', String(m.baseCredits)),
-          m.aspectRatios.slice(0, 4).join(','),
+          (m.aspectRatios || ['audio']).slice(0, 4).join(','),
           m.notes
         ])
       );
@@ -160,11 +162,12 @@ export function registerSystemCommands(program) {
 
   program
     .command('calibrate')
-    .description('Açık Google Flow sayfasının DOM/ARIA elementlerini tarayıp selectors.json oluşturur')
+    .description('Açık Google Flow / Music Flow sayfasının DOM/ARIA elementlerini tarayıp selectors.json oluşturur')
+    .option('--studio <target>', 'Kalibre edilecek stüdyo (flow | music)', 'flow')
     .option('--json', 'JSON çıktı ver')
     .action(async (opts) => {
       try {
-        const res = await calibrateFlowUi();
+        const res = opts.studio === 'music' ? await calibrateMusicUi() : await calibrateFlowUi();
         if (opts.json) {
           return printJson({
             ok: true,
@@ -255,11 +258,12 @@ export function registerSystemCommands(program) {
         ok: true,
         tool: 'gflow',
         purpose:
-          'Google AI Flow CLI for free image generation (0 credits), credit-guarded video generation, reference image uploads, and SQLite asset catalog with unique IDs.',
+          'Google AI Flow & Flow Music Studio CLI for free image generation (0 credits), credit-guarded video generation, Lyria music generation, reference image uploads, and SQLite asset catalog with unique IDs.',
         exitCodes: EXIT_CODES,
         safetyRules: [
           'ALWAYS pass --json when calling gflow from an agent.',
-          'Video generation (`video`, `animate`) and >0 credit image tiers (`-q 4k`) MUST run with `--dry-run --json` first.',
+          'Single `gflow auth login` unlocks both Flow Studio (image/video) and Flow Music Studio (music) via shared Chrome CDP profile.',
+          'Video generation (`video`, `animate`) and >0 credit tiers (`-q 4k`, `lyria-3-pro`) MUST run with `--dry-run --json` first.',
           'NEVER pass `--confirm-credits` until the user explicitly approves the estimated credit cost.',
           'Browser runs headless by default; pass `--headed` only when the user wants to watch.',
           'Humanized mouse/keyboard interactions are ON by default with a fresh random seed per run (`--human-seed <seed>` to pin, `--no-humanize` to disable).',
@@ -271,6 +275,7 @@ export function registerSystemCommands(program) {
           videoAspectRatios: VIDEO_ASPECT_RATIOS,
           imageQualities: IMAGE_QUALITIES,
           videoQualities: VIDEO_QUALITIES,
+          musicQualities: MUSIC_QUALITIES,
           models: listModels().map((m) => ({
             id: m.id,
             displayName: m.displayName,
@@ -295,6 +300,10 @@ export function registerSystemCommands(program) {
           {
             name: 'gflow image -p "<prompt>" [--prompt-file prompt.txt] [--preset youtube-thumb|product-studio|cinematic|shorts|character-sheet|ui-icon] [-m nano-banana|nano-banana-pro|imagen-4] [-a 16:9] [-q standard|high] [-n 1-4] [--ref <pathOrId>] [--ttl 5m] [--dedupe] [--write-meta] [--headed] [--agent-mode] --json',
             when: 'Generate 0-credit images (supports presets, prompt files, reference uploads, and idempotency cache).'
+          },
+          {
+            name: 'gflow music -p "<prompt>" [--lyrics "..."] [--instrumental] [--preset lofi-beats|cinematic-score|synthwave|ambient-focus|podcast-intro] [-m lyria-3.5|lyria-3-clip|lyria-3-pro] [-q standard|high] [-d 60] --json',
+            when: 'Generate music tracks via Google Flow Music Studio (Lyria 3.5 / Clip 0 credits; Lyria 3 Pro requires --confirm-credits).'
           },
           {
             name: 'gflow batch <manifest.json> [--dry-run] [--resume] [--dedupe] [--confirm-credits] --json',

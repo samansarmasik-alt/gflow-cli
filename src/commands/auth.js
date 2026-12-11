@@ -1,6 +1,8 @@
 import fs from 'node:fs';
+import { connectToStudioPage } from '../browser.js';
 import { getPaths, loadConfig } from '../config.js';
 import { getSessionStatus, loginFlow } from '../flow-driver.js';
+import { getMusicSessionStatus } from '../music-driver.js';
 import { c, EXIT_CODES, printError, printJson } from '../output.js';
 
 export function registerAuthCommands(program) {
@@ -10,20 +12,31 @@ export function registerAuthCommands(program) {
 
   auth
     .command('login')
-    .description('İzole Chrome profili açar ve Google AI Flow girişini bekler')
+    .description('İzole Chrome profili açar ve Google AI Flow + Music Flow girişini tek seferde yapar')
+    .option('--studio <target>', 'Hazırlanacak stüdyo (all | flow | music)', 'all')
     .option('--timeout <seconds>', 'Giriş bekleme süresi (saniye)', '180')
     .option('--json', 'JSON çıktı ver')
     .action(async (opts) => {
       try {
         if (!opts.json) {
           process.stdout.write(
-            `${c('cyan', '→')} Google Flow için izole Chrome penceresi açılıyor...\n` +
-              `  Açılan pencerede Gmail hesabınızla giriş yapın. Giriş tamamlanınca CLI otomatik algılayacak.\n`
+            `${c('cyan', '→')} Google Flow & Music Flow için izole Chrome penceresi açılıyor...\n` +
+              `  Açılan pencerede Gmail hesabınızla giriş yapın. Giriş tamamlanınca her iki stüdyo da otomatik hazırlanacak.\n`
           );
         }
         const status = await loginFlow({ timeoutMs: Number(opts.timeout) * 1000 });
+        let musicStatus = null;
+        if (status.authenticated && opts.studio !== 'flow') {
+          try {
+            const musicConn = await connectToStudioPage({ studio: 'music', autoLaunch: false });
+            await musicConn.disconnect();
+            musicStatus = await getMusicSessionStatus().catch(() => null);
+          } catch {
+            // ignore warm-up failure
+          }
+        }
         if (opts.json) {
-          printJson({ ok: status.authenticated, ...status });
+          printJson({ ok: status.authenticated, ...status, ...(musicStatus ? { music: musicStatus } : {}) });
           if (!status.authenticated) process.exitCode = EXIT_CODES.AUTH_REQUIRED;
           return;
         }
@@ -31,6 +44,7 @@ export function registerAuthCommands(program) {
           process.stdout.write(
             `${c('green', '✓')} Giriş başarılı! Hesap: ${c('bold', status.email || '(algılandı)')}` +
               (status.credits !== null ? ` | Kredi: ${c('yellow', status.credits)}` : '') +
+              (musicStatus?.authenticated ? ` | Music Studio: ${c('green', 'hazır')}` : '') +
               '\n'
           );
         } else {
@@ -47,13 +61,34 @@ export function registerAuthCommands(program) {
   auth
     .command('status')
     .description('Aktif Google oturumu ve kredi bakiyesini kontrol eder')
+    .option('--studio <target>', 'Kontrol edilecek stüdyo (flow | music | all)', 'flow')
     .option('--mock', 'Mock/test modunda çalıştır')
     .option('--json', 'JSON çıktı ver')
     .action(async (opts) => {
       try {
+        const studio = String(opts.studio || 'flow').toLowerCase();
+        if (studio === 'music') {
+          const ms = await getMusicSessionStatus({ mock: opts.mock });
+          if (opts.json) {
+            printJson({ ok: ms.authenticated, ...ms });
+            if (!ms.authenticated) process.exitCode = EXIT_CODES.AUTH_REQUIRED;
+            return;
+          }
+          process.stdout.write(
+            ms.authenticated
+              ? `${c('green', '✓ Music Studio oturumu aktif')} (${ms.email || 'aktif'})\n`
+              : `${c('red', '✗ Music Studio oturumu aktif değil')}\n`
+          );
+          if (!ms.authenticated) process.exitCode = EXIT_CODES.AUTH_REQUIRED;
+          return;
+        }
+
         const status = await getSessionStatus({ mock: opts.mock });
+        const musicStatus =
+          studio === 'all' ? await getMusicSessionStatus({ mock: opts.mock }).catch(() => null) : null;
+
         if (opts.json) {
-          printJson({ ok: status.authenticated, ...status });
+          printJson({ ok: status.authenticated, ...status, ...(musicStatus ? { music: musicStatus } : {}) });
           if (!status.authenticated) process.exitCode = EXIT_CODES.AUTH_REQUIRED;
           return;
         }
@@ -64,6 +99,11 @@ export function registerAuthCommands(program) {
             `  Kredi  : ${status.credits !== null ? c('yellow', status.credits) : '(okunamadı)'}\n`
           );
           process.stdout.write(`  URL    : ${status.url}\n`);
+          if (musicStatus) {
+            process.stdout.write(
+              `  Music  : ${musicStatus.authenticated ? c('green', 'aktif') : c('red', 'kapalı')}\n`
+            );
+          }
         } else {
           process.stdout.write(`${c('red', '✗ Oturum aktif değil')}\n`);
           process.stdout.write(`  Giriş yapmak için: ${c('cyan', 'gflow auth login')}\n`);

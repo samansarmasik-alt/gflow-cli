@@ -91,6 +91,18 @@ Remember: **Always dry-run first and ask the user for credit approval!**
 - Supported video models: `veo-3.1-lite` (~10 kredi), `veo-3.1-fast` (~20 kredi), `veo-3.1-quality` (~100 kredi), `omni-flash-1.2` (1-3 kredi/sn).
 - Supported video aspect ratios: `16:9`, `9:16`, `1:1`.
 
+## 4B. Generating Music (`gflow music`)
+
+Single `gflow auth login` unlocks both **Flow Studio** and **Flow Music Studio** (`flowmusic.google`) via the shared Chrome CDP profile.
+
+- Free music generation (`lyria-3.5`, `lyria-3-clip` = **0 credits**):
+  ```bash
+  gflow music -p "Warm lo-fi chillhop beat, vinyl crackle, 80 BPM" --preset lofi-beats --instrumental --json
+  gflow music -p "Indie synthpop song" --lyrics "Neon lights in the rain..." -m lyria-3.5 -d 60 --json
+  ```
+- Paid music model (`lyria-3-pro` = 5-10 credits): **Always `--dry-run --json` first and ask user approval before `--confirm-credits`!**
+- Music presets: `lofi-beats`, `cinematic-score`, `synthwave`, `ambient-focus`, `podcast-intro`.
+
 ## 5. Catalog, History, ID Lookup & Remixing
 
 Every generated file is stored in SQLite (`~/.gflow/catalog.sqlite`) with sequential IDs (`img_0001`, `vid_0001`) and full lineage:

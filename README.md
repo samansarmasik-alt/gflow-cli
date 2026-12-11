@@ -6,7 +6,7 @@ Google hesabınızla (Gmail) **Google AI Flow** (`labs.google/fx/tools/flow`) ü
 
 - **Doğal Google Oturumu (Chrome CDP):** Bot korumasına takılmadan bilgisayardaki gerçek Chrome'u izole bir profille (`~/.gflow/chrome-profile`) açar. Varsayılan **headless** (arka planda görünmez), `--headed` ile görünür.
 - **Seed Bazlı İnsansı Etkileşim (Humanizer):** Her çalıştırmada rastgele bir seed seçip o seed'e özel kübik Bézier fare eğrileri, Fitts's Law hızlanma/yavaşlama, overshoot düzeltmesi, mikro titreme ve doğal klavye ritmi uygular (varsayılan açık; `--human-seed <seed>` ile sabitlenebilir, `--no-humanize` ile kapatılabilir).
-- **Ücretsiz Fotoğraf Üretimi:** `nano-banana`, `nano-banana-pro` (2.1), `imagen-4` modelleriyle varsayılan 0 kredi üretim.
+- **Ücretsiz Fotoğraf & Müzik Üretimi:** Fotoğrafta `nano-banana`, `nano-banana-pro` (2.1), `imagen-4`; müzikte **Flow Music Studio** (`flowmusic.google`) üzerinden `lyria-3.5` ve `lyria-3-clip` ile 0 kredi üretim (`gflow music`). Tek `gflow auth login` her iki stüdyoyu da otomatik açar.
 - **Agent Mode & Modal Koruması:** Google Flow Ajan Modu varsayılan kapalı tutulur (`--agent-mode` ile açılır); güncelleme / "Yenilikler" dialog'ları otomatik kapatılır.
 - **Kredi Güvenlik Kilidi:** Video üretimi (`veo-3.1-lite`, `veo-3.1-fast`, `veo-3.1-quality`, `omni-flash-1.2`) ve 0'dan fazla kredi harcayan tüm işlemler `--confirm-credits` olmadan **asla** çalışmaz (`exit code 2`).
 - **Stil Presetleri (`gflow preset`):** `youtube-thumb`, `product-studio`, `cinematic`, `shorts`, `character-sheet`, `ui-icon` hazır profilleri + özel preset kaydetme.

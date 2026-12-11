@@ -393,4 +393,80 @@ describe('gflow CLI end-to-end', () => {
     );
     assert.equal(disabled.humanize, false);
   });
+
+  it('supports Flow Music Studio: Lyria models, free music, lyria-3-pro credit guard, remix, mixed batch & stats', () => {
+    // 1) Müzik modelleri listelenmeli
+    const musModels = JSON.parse(runGflow(['models', '-t', 'music', '--json']).stdout);
+    assert.ok(musModels.models.some((m) => m.id === 'lyria-3.5' && m.baseCredits === 0));
+    assert.ok(musModels.models.some((m) => m.id === 'lyria-3-clip' && m.baseCredits === 0));
+    assert.ok(musModels.models.some((m) => m.id === 'lyria-3-pro' && m.baseCredits > 0));
+
+    // 2) Ücretsiz müzik üretimi (lofi-beats + instrumental + lyrics)
+    const m1 = JSON.parse(
+      runGflow([
+        'music',
+        '-p', 'Late night coding session beat',
+        '--preset', 'lofi-beats',
+        '--instrumental',
+        '--lyrics', 'Instrumental vibe',
+        '--mock',
+        '--json'
+      ]).stdout
+    );
+    assert.equal(m1.ok, true);
+    assert.equal(m1.creditsSpent, 0);
+    assert.match(m1.assets[0].id, /^mus_\d+/);
+    assert.equal(m1.assets[0].instrumental, true);
+    assert.equal(m1.assets[0].lyrics, 'Instrumental vibe');
+    assert.ok(fs.existsSync(m1.assets[0].filePath));
+
+    // 3) lyria-3-pro kredi kilidi (--confirm-credits olmadan exit code 2)
+    const blocked = runGflow(
+      ['music', '-p', 'Epic orchestra finale', '-m', 'lyria-3-pro', '--mock', '--json'],
+      { expectFail: true }
+    );
+    assert.equal(blocked.code, 2);
+    const blockedJson = JSON.parse(blocked.stdout);
+    assert.equal(blockedJson.code, 'CONFIRMATION_REQUIRED');
+
+    const paid = JSON.parse(
+      runGflow([
+        'music',
+        '-p', 'Epic orchestra finale',
+        '-m', 'lyria-3-pro',
+        '--confirm-credits',
+        '--mock',
+        '--json'
+      ]).stdout
+    );
+    assert.equal(paid.ok, true);
+    assert.equal(paid.creditsSpent, 5);
+
+    // 4) Müzik ID remix
+    const remixed = JSON.parse(
+      runGflow(['remix', m1.assets[0].id, '--append-prompt', 'rainy window ambience', '--mock', '--json']).stdout
+    );
+    assert.equal(remixed.ok, true);
+    assert.equal(remixed.assets[0].parentId, m1.assets[0].id);
+
+    // 5) Karma batch (image + music)
+    const mixedManifest = path.join(tmpHome, 'mixed-studio.json');
+    fs.writeFileSync(
+      mixedManifest,
+      JSON.stringify({
+        jobs: [
+          { key: 'cover', type: 'image', prompt: 'Lo-fi anime desk', preset: 'youtube-thumb' },
+          { key: 'track', type: 'music', prompt: 'Chill midnight beat', preset: 'lofi-beats', instrumental: true }
+        ]
+      }),
+      'utf8'
+    );
+    const batchRes = JSON.parse(runGflow(['batch', mixedManifest, '--mock', '--json']).stdout);
+    assert.equal(batchRes.ok, true);
+    assert.equal(batchRes.completed, 2);
+
+    // 6) Stats totalMusic sayısını raporlamalı
+    const stats = JSON.parse(runGflow(['stats', '--json']).stdout);
+    assert.ok(stats.stats.totalMusic >= 4);
+  });
 });

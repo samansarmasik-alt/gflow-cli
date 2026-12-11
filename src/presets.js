@@ -79,6 +79,62 @@ export const BUILTIN_PRESETS = {
       'minimalist modern app icon design, centered balanced geometry, crisp edges, high contrast, subtle depth',
     negative: 'photographic noise, tiny unreadable text, busy background',
     tags: ['ui', 'icon']
+  },
+  // --- MUSIC PRESETS ---
+  'lofi-beats': {
+    name: 'lofi-beats',
+    builtin: true,
+    type: 'music',
+    model: 'lyria-3.5',
+    quality: 'standard',
+    count: 1,
+    promptSuffix:
+      'warm lo-fi hip hop chillhop beat, dusty vinyl crackle, mellow Rhodes electric piano, boom-bap drums, 80 BPM',
+    tags: ['music', 'lofi', 'chill']
+  },
+  'cinematic-score': {
+    name: 'cinematic-score',
+    builtin: true,
+    type: 'music',
+    model: 'lyria-3.5',
+    quality: 'standard',
+    count: 1,
+    promptSuffix:
+      'epic orchestral film score, sweeping strings, deep brass swells, emotional crescendo, wide concert hall reverb',
+    tags: ['music', 'cinematic', 'orchestral']
+  },
+  synthwave: {
+    name: 'synthwave',
+    builtin: true,
+    type: 'music',
+    model: 'lyria-3.5',
+    quality: 'standard',
+    count: 1,
+    promptSuffix:
+      '80s retro synthwave, analog Juno pads, punchy gated snare, driving arpeggiated bassline, neon night drive',
+    tags: ['music', 'synthwave', 'retro']
+  },
+  'ambient-focus': {
+    name: 'ambient-focus',
+    builtin: true,
+    type: 'music',
+    model: 'lyria-3.5',
+    quality: 'standard',
+    count: 1,
+    promptSuffix:
+      'deep ambient focus soundscape, soft evolving granular pads, gentle harmonic textures, no harsh percussion',
+    tags: ['music', 'ambient', 'focus']
+  },
+  'podcast-intro': {
+    name: 'podcast-intro',
+    builtin: true,
+    type: 'music',
+    model: 'lyria-3-clip',
+    quality: 'standard',
+    count: 1,
+    promptSuffix:
+      'upbeat modern tech podcast intro jingle, clean acoustic guitar and subtle synth groove, crisp broadcast mix',
+    tags: ['music', 'podcast', 'jingle']
   }
 };
 
