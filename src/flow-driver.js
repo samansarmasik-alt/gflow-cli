@@ -755,7 +755,8 @@ async function uploadReferenceFiles(page, files, human = null) {
 
   const wait = async (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // 0) Prompt kutusunu odakla: ekleme butonu ancak composer odaktayken görünür oluyor
+  // 0) Açık kalmış overlay/backdrop varsa kapat ve prompt kutusunu odakla
+  await closeOpenOverlays(page);
   const promptBox = page.locator('[role="textbox"]').first();
   if (await promptBox.isVisible().catch(() => false)) {
     await click(promptBox).catch(() => {});
@@ -763,8 +764,63 @@ async function uploadReferenceFiles(page, files, human = null) {
   }
 
   const afterUpload = async () => {
-    if (human) await human.pause(1800, 2900);
-    else await wait(2500);
+    // Yüklemenin ("Yükleniyor" / "Uploading") bitmesini bekle (en az 1.5s, maks 35s)
+    await wait(1500);
+    const uploadDeadline = Date.now() + 35_000;
+    while (Date.now() < uploadDeadline) {
+      const stillUploading = await page
+        .locator('.cdk-overlay-container')
+        .innerText()
+        .then((t) => /yükleniyor|uploading/i.test(t || ''))
+        .catch(() => false);
+      if (!stillUploading) break;
+      await wait(500);
+    }
+    await wait(400);
+
+    // Yüklenen her dosyayı "İsteme ekle" / "Add to prompt" ile prompta iliştir
+    for (const f of files) {
+      const baseName = path.basename(f);
+      const overlayVisible = await page
+        .locator('.cdk-overlay-container button')
+        .first()
+        .isVisible()
+        .catch(() => false);
+      if (!overlayVisible) {
+        const reopenBtn = page
+          .locator(
+            'button[aria-label*="istem kutusuna ekle" i], button[aria-label*="Add content" i], button[aria-label*="İçerik ekle" i]'
+          )
+          .last();
+        if (await reopenBtn.isVisible().catch(() => false)) {
+          await click(reopenBtn).catch(() => {});
+          await wait(600);
+        }
+      }
+
+      const addToPromptBtns = page
+        .locator('.cdk-overlay-container button, [role="dialog"] button')
+        .filter({ hasText: /isteme ekle|add to prompt/i });
+
+      if ((await addToPromptBtns.count()) > 0) {
+        const targetBtn = addToPromptBtns.first();
+        if (await targetBtn.isVisible().catch(() => false)) {
+          await click(targetBtn).catch(() => {});
+          await wait(750);
+          continue;
+        }
+      }
+
+      const cardBtn = page
+        .locator('.cdk-overlay-container button, [role="dialog"] button')
+        .filter({ hasText: new RegExp(escapeRegex(baseName), 'i') })
+        .first();
+      if (await cardBtn.isVisible().catch(() => false)) {
+        await click(cardBtn).catch(() => {});
+        await wait(750);
+      }
+    }
+
     await closeOpenOverlays(page);
   };
 
