@@ -155,6 +155,7 @@ export async function connectToStudioPage({
 
   let alive = await isCdpAlive(cdpPort);
   const aliveIsHeadless = Boolean(alive && isCdpProcessHeadless(cdpPort, alive));
+  let shouldCloseBrowserOnDisconnect = false;
 
   if (!alive) {
     if (!autoLaunch) {
@@ -162,10 +163,15 @@ export async function connectToStudioPage({
         `Chrome CDP (${cdpPort}) çalışmıyor. Önce \`gflow auth login\` komutunu çalıştırın.`
       );
     }
-    await launchManagedChrome({ url: studioUrl, port: cdpPort, headless });
+    const launched = await launchManagedChrome({ url: studioUrl, port: cdpPort, headless });
+    if (launched.headless && !cfg.keepBrowserAlive) {
+      shouldCloseBrowserOnDisconnect = true;
+    }
   } else if (wantVisible && aliveIsHeadless) {
     // Mevcut Chrome headless çalışıyorsa kapatıp görünür pencerede yeniden başlat
     await launchManagedChrome({ url: studioUrl, port: cdpPort, headless: false });
+  } else if (aliveIsHeadless && !wantVisible && !cfg.keepBrowserAlive) {
+    shouldCloseBrowserOnDisconnect = true;
   }
 
   const browser = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`);
@@ -195,6 +201,9 @@ export async function connectToStudioPage({
         await browser.close();
       } catch {
         // ignore
+      }
+      if (shouldCloseBrowserOnDisconnect) {
+        await closeExistingCdpBrowser(cdpPort);
       }
     }
   };

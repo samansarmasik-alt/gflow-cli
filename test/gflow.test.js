@@ -202,6 +202,7 @@ describe('gflow CLI end-to-end', () => {
     const show = JSON.parse(runGflow(['config', 'show', '--json']).stdout);
     assert.equal(show.config.defaultImageAspect, '4:3');
     assert.equal(show.config.headless, true);
+    assert.equal(show.config.keepBrowserAlive, false);
     assert.equal(show.config.defaultAgentMode, false);
     assert.equal(show.config.autoPruneEnabled, false);
   });
