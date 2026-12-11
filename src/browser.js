@@ -102,7 +102,7 @@ export async function launchManagedChrome({ url = null, port = null, headless = 
   ];
 
   if (runHeadless) {
-    args.push('--headless=new');
+    args.push('--headless=new', '--mute-audio');
   } else {
     args.push('--new-window', '--window-position=80,50');
   }
