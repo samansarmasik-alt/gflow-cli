@@ -18,20 +18,21 @@ import { c, EXIT_CODES, printError, printJson, printTable } from '../output.js';
 export function registerSystemCommands(program) {
   program
     .command('models')
-    .description('Desteklenen Google Flow fotoğraf ve video modellerini listeler')
+    .description('Desteklenen Google Flow fotoğraf, video ve müzik modellerini listeler')
     .option('-t, --type <type>', 'Filtrele: image | video | music')
-    .option('--live', 'Açık Google Flow sekmesinden canlı model isimlerini de oku')
+    .option('--live', 'Açık/canlı Google Flow sekmesinden modelleri çek ve önbelleğe kaydet')
+    .option('--sync', '--live ile aynı: canlı modelleri çekip ~/.gflow/models-cache.json dosyasına kaydeder')
     .option('--json', 'JSON çıktı ver')
     .action(async (opts) => {
-      const catalog = listModels(opts.type || null);
       let live = null;
-      if (opts.live) {
+      if (opts.live || opts.sync) {
         try {
           live = await scrapeLiveModels();
         } catch (err) {
           return printError(err.message, { json: opts.json, exitCode: EXIT_CODES.BROWSER_ERROR });
         }
       }
+      const catalog = listModels(opts.type || null);
 
       if (opts.json) {
         return printJson({ ok: true, models: catalog, ...(live ? { live } : {}) });
@@ -298,7 +299,11 @@ export function registerSystemCommands(program) {
             when: 'Check if Google session is active before first generation.'
           },
           {
-            name: 'gflow image -p "<prompt>" [--prompt-file prompt.txt] [--preset youtube-thumb|product-studio|cinematic|shorts|character-sheet|ui-icon] [-m nano-banana|nano-banana-pro|imagen-4] [-a 16:9] [-q standard|high] [-n 1-4] [--ref <pathOrId>] [--ttl 5m] [--dedupe] [--write-meta] [--headed] [--agent-mode] --json',
+            name: 'gflow models --sync --json',
+            when: 'Fetch and cache the latest live models (e.g. Nano Banana 3) directly from Google Flow.'
+          },
+          {
+            name: 'gflow image -p "<prompt>" [--prompt-file prompt.txt] [--preset youtube-thumb|product-studio|cinematic|shorts|character-sheet|ui-icon] [-m nano-banana|nano-banana-3|nano-banana-2.1|nano-banana-pro|imagen-4] [-a 16:9] [-q standard|high] [-n 1-4] [--ref <pathOrId>] [--ttl 5m] [--dedupe] [--write-meta] [--headed] [--agent-mode] --json',
             when: 'Generate 0-credit images (supports presets, prompt files, reference uploads, and idempotency cache).'
           },
           {

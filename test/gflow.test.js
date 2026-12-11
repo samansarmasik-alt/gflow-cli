@@ -470,4 +470,30 @@ describe('gflow CLI end-to-end', () => {
     const stats = JSON.parse(runGflow(['stats', '--json']).stdout);
     assert.ok(stats.stats.totalMusic >= 4);
   });
+
+  it('includes Nano Banana 3 & 2 Lite and discovers dynamically cached live models', () => {
+    const models = JSON.parse(runGflow(['models', '--json']).stdout);
+    assert.ok(models.models.some((m) => m.id === 'nano-banana-3'));
+    assert.ok(models.models.some((m) => m.id === 'nano-banana-2-lite'));
+
+    // Dinamik önbelleğe yeni bir model yazıldığında CLI onu otomatik tanımalı
+    const cacheFile = path.join(tmpHome, 'models-cache.json');
+    fs.writeFileSync(
+      cacheFile,
+      JSON.stringify({
+        syncedAt: new Date().toISOString(),
+        models: [{ id: 'nano-banana-99', displayName: 'Nano Banana 99', type: 'image' }]
+      }),
+      'utf8'
+    );
+
+    const withDynamic = JSON.parse(runGflow(['models', '--json']).stdout);
+    assert.ok(withDynamic.models.some((m) => m.id === 'nano-banana-99' && m.dynamic === true));
+
+    const gen = JSON.parse(
+      runGflow(['image', '-p', 'Dynamic model test', '-m', 'nano-banana-99', '--mock', '--json']).stdout
+    );
+    assert.equal(gen.ok, true);
+    assert.equal(gen.assets[0].model, 'nano-banana-99');
+  });
 });

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { connectToFlowPage, launchManagedChrome } from './browser.js';
 import { ensureDirs, loadConfig } from './config.js';
 import { createHumanizer } from './humanizer.js';
-import { resolveModel } from './models.js';
+import { resolveModel, saveCachedModels, slugifyModelName } from './models.js';
 
 // Geçerli minimal 1x1 PNG (mock/test modu için)
 const MINIMAL_PNG_BASE64 =
@@ -51,6 +51,7 @@ export async function loginFlow({ timeoutMs = 180_000 } = {}) {
       await dismissModals(conn.page);
       const status = await inspectSessionOnPage(conn.page);
       if (status.authenticated) {
+        await scrapeLiveModelsOnPage(conn.page).catch(() => {});
         return status;
       }
       await new Promise((r) => setTimeout(r, 1500));
@@ -294,27 +295,94 @@ export async function calibrateFlowUi({ headless = null } = {}) {
   }
 }
 
+export async function scrapeLiveModelsOnPage(page) {
+  const trigger = page
+    .locator(
+      'button[aria-label*="Ayarlar tetikleyicisi" i], button[aria-label*="Settings trigger" i]'
+    )
+    .first();
+
+  if (!(await trigger.isVisible().catch(() => false))) {
+    return { models: [], savedCount: 0, cacheFile: null };
+  }
+
+  await trigger.click().catch(() => {});
+  await new Promise((r) => setTimeout(r, 500));
+
+  const ignoreRx =
+    /^(resim|image|video|kareler|içerik öğeleri|yükselt|close|x[1-4]|16:9|9:16|4:3|3:4|1:1|360p|720p|1080p|4k|arrow_drop_down|düşük|orta|yüksek|low|medium|high|standard)$/i;
+
+  const discovered = [];
+  const seenIds = new Set();
+
+  for (const [kind, rx] of [
+    ['image', /resim|image/i],
+    ['video', /video/i]
+  ]) {
+    const radio = page.locator('button[role="radio"]').filter({ hasText: rx }).first();
+    if (await radio.isVisible().catch(() => false)) {
+      await radio.click().catch(() => {});
+      await new Promise((r) => setTimeout(r, 350));
+    }
+
+    const dd = page
+      .locator('button[aria-label*="Model ailesi" i], button[aria-label*="Select model" i]')
+      .first();
+    if (!(await dd.isVisible().catch(() => false))) continue;
+
+    await dd.click().catch(() => {});
+    await new Promise((r) => setTimeout(r, 450));
+
+    const rawTexts = await page
+      .locator(
+        '.cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="option"], .cdk-overlay-container button'
+      )
+      .evaluateAll((els) => els.map((e) => (e.innerText || '').trim()).filter(Boolean))
+      .catch(() => []);
+
+    for (const raw of rawTexts) {
+      const cleaned = raw
+        .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
+        .replace(/\narrow_drop_down$/i, '')
+        .replace(/\ninfo$/i, '')
+        .trim();
+      if (!cleaned || cleaned.includes('\n') || ignoreRx.test(cleaned)) continue;
+      if (/^(16:9|9:16|4:3|3:4|1:1|360p|720p|1080p|x\d)/i.test(cleaned)) continue;
+
+      const id = slugifyModelName(cleaned);
+      if (!id || seenIds.has(`${kind}:${id}`)) continue;
+      seenIds.add(`${kind}:${id}`);
+      discovered.push({ id, displayName: cleaned, type: kind });
+    }
+
+    await page.keyboard.press('Escape').catch(() => {});
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
+  await page.keyboard.press('Escape').catch(() => {});
+  await new Promise((r) => setTimeout(r, 200));
+
+  let cacheFile = null;
+  if (discovered.length > 0) {
+    cacheFile = saveCachedModels(discovered);
+  }
+  return { models: discovered, savedCount: discovered.length, cacheFile };
+}
+
 export async function scrapeLiveModels({ headless = null } = {}) {
-  const conn = await connectToFlowPage({ autoLaunch: false, headless });
+  const conn = await connectToFlowPage({ autoLaunch: true, headless });
   try {
     await ensureWorkspaceOpen(conn.page);
-    const detected = await conn.page.evaluate(() => {
-      const text = document.body?.innerText || '';
-      const knownPatterns = [
-        /Nano Banana(?:\s+Pro|\s+2(?:\.\d)?)?/gi,
-        /Imagen\s*\d(?:\.\d)?/gi,
-        /Veo\s*\d(?:\.\d)?(?:\s*[-–]?\s*(?:Lite|Fast|Quality))?/gi,
-        /Omni\s*Flash(?:\s*\d(?:\.\d)?)?/gi
-      ];
-      const found = new Set();
-      for (const re of knownPatterns) {
-        const matches = text.match(re) || [];
-        for (const m of matches) found.add(m.trim());
-      }
-      return [...found];
-    });
+    const synced = await scrapeLiveModelsOnPage(conn.page);
     const session = await inspectSessionOnPage(conn.page);
-    return { models: detected, credits: session.credits, url: session.url };
+    return {
+      models: synced.models.map((m) => m.displayName),
+      entries: synced.models,
+      savedCount: synced.savedCount,
+      cacheFile: synced.cacheFile,
+      credits: session.credits,
+      url: session.url
+    };
   } finally {
     await conn.disconnect();
   }
@@ -381,6 +449,17 @@ export async function runGeneration(spec) {
     );
     await ensureWorkspaceOpen(conn.page, human);
     if (cfg.autoDismissModals) await dismissModals(conn.page);
+
+    if (cfg.autoSyncModels) {
+      const { modelsCacheFile } = ensureDirs();
+      const cacheStale =
+        !fs.existsSync(modelsCacheFile) ||
+        Date.now() - fs.statSync(modelsCacheFile).mtimeMs > 86_400_000;
+      if (cacheStale) {
+        await scrapeLiveModelsOnPage(conn.page).catch(() => {});
+      }
+    }
+
     await human.idleWander(conn.page);
 
     // Agent Mode varsayılan KAPALI; sadece --agent-mode ile açılır

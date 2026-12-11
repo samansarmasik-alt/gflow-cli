@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import { getPaths } from './config.js';
+
 /**
  * Google Flow model kataloğu, doğrulama ve kredi hesaplama motoru.
  * Not: Google Flow kredi politikaları zamanla değişebilir; bu tablo
@@ -37,6 +40,30 @@ export const MODEL_CATALOG = {
     aspectRatios: IMAGE_ASPECT_RATIOS,
     maxCount: 4,
     notes: 'Google Flow Nano Banana 2.1 modeli (0 kredi / ücretsiz, 4K upscale hariç).'
+  },
+  'nano-banana-2-lite': {
+    id: 'nano-banana-2-lite',
+    displayName: 'Nano Banana 2 Lite',
+    aliases: ['nb2-lite', '2-lite', 'banana-2-lite'],
+    type: 'image',
+    uiLabels: ['Nano Banana 2 Lite'],
+    baseCredits: 0,
+    qualityMultiplier: { low: 0, standard: 0, medium: 0, high: 0, '1k': 0, '2k': 0, '4k': 5 },
+    aspectRatios: IMAGE_ASPECT_RATIOS,
+    maxCount: 4,
+    notes: 'Hızlı hafif Nano Banana 2 Lite modeli (0 kredi / ücretsiz).'
+  },
+  'nano-banana-3': {
+    id: 'nano-banana-3',
+    displayName: 'Nano Banana 3',
+    aliases: ['nb3', 'nb-3', 'nano-3', 'banana-3', '3'],
+    type: 'image',
+    uiLabels: ['Nano Banana 3'],
+    baseCredits: 0,
+    qualityMultiplier: { low: 0, standard: 0, medium: 0, high: 0, '1k': 0, '2k': 0, '4k': 5 },
+    aspectRatios: IMAGE_ASPECT_RATIOS,
+    maxCount: 4,
+    notes: 'En güncel Google Flow Nano Banana 3 modeli (0 kredi / ücretsiz, 4K upscale hariç).'
   },
   'nano-banana-pro': {
     id: 'nano-banana-pro',
@@ -112,9 +139,9 @@ export const MODEL_CATALOG = {
   'omni-flash-1.2': {
     id: 'omni-flash-1.2',
     displayName: 'Omni Flash 1.2',
-    aliases: ['omni', 'omni-flash', 'flash'],
+    aliases: ['omni', 'omni-flash', 'omni-1.2-flash', 'flash'],
     type: 'video',
-    uiLabels: ['Omni Flash 1.2', 'Omni Flash'],
+    uiLabels: ['Omni 1.2 Flash', 'Omni Flash 1.2', 'Omni Flash'],
     baseCredits: 3,
     perSecond: true,
     qualityCreditsPerSec: { '360p': 1, '720p': 3, '1080p': 5, '4k': 10 },
@@ -170,12 +197,91 @@ export const MODEL_CATALOG = {
   }
 };
 
+export function slugifyModelName(label) {
+  return String(label || '')
+    .replace(/[\u{1F300}-\u{1FAFF}]/gu, '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9.]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+export function loadCachedModels() {
+  try {
+    const { modelsCacheFile } = getPaths();
+    if (!fs.existsSync(modelsCacheFile)) return [];
+    const parsed = JSON.parse(fs.readFileSync(modelsCacheFile, 'utf8'));
+    return Array.isArray(parsed?.models) ? parsed.models : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCachedModels(entries) {
+  const { modelsCacheFile } = getPaths();
+  const payload = {
+    syncedAt: new Date().toISOString(),
+    models: entries
+  };
+  const tmp = `${modelsCacheFile}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, modelsCacheFile);
+  return modelsCacheFile;
+}
+
+export function listModels(type = null) {
+  const map = new Map();
+  for (const m of Object.values(MODEL_CATALOG)) {
+    map.set(m.id, { ...m, uiLabels: [...(m.uiLabels || [])], aliases: [...(m.aliases || [])] });
+  }
+
+  for (const cached of loadCachedModels()) {
+    if (!cached?.id || !cached?.type) continue;
+    if (map.has(cached.id)) {
+      const existing = map.get(cached.id);
+      if (cached.displayName && !existing.uiLabels.includes(cached.displayName)) {
+        existing.uiLabels.unshift(cached.displayName);
+      }
+      existing.liveSeen = true;
+    } else {
+      const isVideo = cached.type === 'video';
+      const isMusic = cached.type === 'music';
+      map.set(cached.id, {
+        id: cached.id,
+        displayName: cached.displayName || cached.id,
+        aliases: cached.aliases || [],
+        type: cached.type,
+        uiLabels: [cached.displayName || cached.id],
+        baseCredits: isVideo ? 10 : 0,
+        ...(isVideo
+          ? {
+              perSecond: false,
+              qualityCredits: { '360p': 5, '720p': 10, '1080p': 20, '4k': 40 },
+              aspectRatios: VIDEO_ASPECT_RATIOS,
+              durations: [5, 8]
+            }
+          : isMusic
+            ? { qualityMultiplier: { standard: 0, high: 0 }, durations: [30, 60, 120] }
+            : {
+                qualityMultiplier: { low: 0, standard: 0, medium: 0, high: 0, '1k': 0, '2k': 0, '4k': 5 },
+                aspectRatios: IMAGE_ASPECT_RATIOS
+              }),
+        maxCount: 4,
+        dynamic: true,
+        liveSeen: true,
+        notes: 'Canlı Google Flow sayfasından otomatik keşfedilen model.'
+      });
+    }
+  }
+
+  return [...map.values()].filter((m) => !type || m.type === type);
+}
+
 export function resolveModel(nameOrAlias, expectedType = null) {
   if (!nameOrAlias) return null;
   const needle = String(nameOrAlias).trim().toLowerCase();
 
-  for (const model of Object.values(MODEL_CATALOG)) {
-    if (expectedType && model.type !== expectedType) continue;
+  for (const model of listModels(expectedType)) {
     if (
       model.id === needle ||
       model.displayName.toLowerCase() === needle ||
@@ -185,10 +291,6 @@ export function resolveModel(nameOrAlias, expectedType = null) {
     }
   }
   return null;
-}
-
-export function listModels(type = null) {
-  return Object.values(MODEL_CATALOG).filter((m) => !type || m.type === type);
 }
 
 export function normalizeAspectRatio(aspect, type) {

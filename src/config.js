@@ -14,6 +14,7 @@ export const DEFAULT_CONFIG = {
   humanize: true, // varsayılan insansı fare/klavye hareketleri (her çalışmada rastgele seed)
   defaultAgentMode: false, // varsayılan KAPALI; --agent-mode ile açılır
   autoDismissModals: true, // güncelleme / yenilikler ekranlarını otomatik kapat
+  autoSyncModels: true, // girişte ve 24 saatte bir canlı modelleri otomatik senkronize et
   autoPruneEnabled: false, // varsayılan KAPALI; açılırsa taşınmayan eski dosyaları siler
   autoPruneAfterHours: 168, // 7 gün (sadece autoPruneEnabled=true ise uygulanır)
   defaultImageModel: 'nano-banana',
@@ -54,6 +55,7 @@ export function getPaths() {
     profileDir: path.join(home, 'chrome-profile'),
     selectorsFile: path.join(home, 'selectors.json'),
     musicSelectorsFile: path.join(home, 'music-selectors.json'),
+    modelsCacheFile: path.join(home, 'models-cache.json'),
     presetsFile: path.join(home, 'presets.json'),
     outputRoot,
     imagesDir: path.join(outputRoot, 'images'),
