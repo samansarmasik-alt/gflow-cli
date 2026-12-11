@@ -229,24 +229,23 @@ export async function runMusicGeneration(spec) {
     }
 
     const existingAudio = await collectAudioUrls(conn.page);
-    const capturedBuffers = [];
+    const detectedUrls = [];
     let clickedAt = 0;
 
-    const responseHandler = async (res) => {
+    const responseHandler = (res) => {
       try {
-        const ct = (res.headers()['content-type'] || '').toLowerCase();
-        if (!/^audio\/(mpeg|mp3|wav|x-wav|mp4|aac|ogg|webm|flac)/i.test(ct)) return;
         const url = res.url();
+        const ct = (res.headers()['content-type'] || '').toLowerCase();
+        if (!isMusicClipUrl(url) && !/^audio\/(mpeg|mp3|wav|x-wav|mp4|aac|ogg|webm|flac)/i.test(ct)) {
+          return;
+        }
         if (existingAudio.has(url)) return;
         if (!clickedAt || Date.now() - clickedAt < 2500) {
           existingAudio.add(url);
           return;
         }
-        const cl = Number(res.headers()['content-length'] || 0);
-        if (cl > 0 && cl < 20_000) return;
-        const body = await res.body();
-        if (body.length >= 20_000) {
-          capturedBuffers.push({ url, contentType: ct, buffer: body });
+        if (!detectedUrls.includes(url)) {
+          detectedUrls.push(url);
         }
       } catch {
         // ignore
@@ -264,21 +263,24 @@ export async function runMusicGeneration(spec) {
     const seenUrls = new Set(existingAudio);
 
     while (Date.now() < deadline && downloaded.length < count) {
-      while (capturedBuffers.length > 0 && downloaded.length < count) {
-        const item = capturedBuffers.shift();
-        if (seenUrls.has(item.url)) continue;
-        seenUrls.add(item.url);
-        const idx = downloaded.length;
-        const ext = guessAudioExt(item.contentType);
-        const assetId = assetIds[idx] || `mus_${Date.now()}_${idx}`;
-        const filePath = path.join(outputDir, `${assetId}_${modelId}.${ext}`);
-        fs.writeFileSync(filePath, item.buffer);
-        downloaded.push({
-          assetId,
-          filePath,
-          mimeType: item.contentType,
-          sourceUrl: item.url
-        });
+      while (detectedUrls.length > 0 && downloaded.length < count) {
+        const url = detectedUrls.shift();
+        if (seenUrls.has(url)) continue;
+        const data = await downloadFullAudio(conn.context, conn.page, url);
+        if (data && data.buffer.length >= 20_000) {
+          seenUrls.add(url);
+          const idx = downloaded.length;
+          const ext = guessAudioExt(data.contentType, url);
+          const assetId = assetIds[idx] || `mus_${Date.now()}_${idx}`;
+          const filePath = path.join(outputDir, `${assetId}_${modelId}.${ext}`);
+          fs.writeFileSync(filePath, data.buffer);
+          downloaded.push({
+            assetId,
+            filePath,
+            mimeType: data.contentType || 'audio/mp4',
+            sourceUrl: url
+          });
+        }
       }
 
       if (downloaded.length >= count) break;
@@ -287,18 +289,18 @@ export async function runMusicGeneration(spec) {
         const domUrls = await collectAudioUrls(conn.page);
         for (const url of domUrls) {
           if (seenUrls.has(url)) continue;
-          const data = await fetchAudioViaPage(conn.page, url);
+          const data = await downloadFullAudio(conn.context, conn.page, url);
           if (data && data.buffer.length >= 20_000) {
             seenUrls.add(url);
             const idx = downloaded.length;
-            const ext = guessAudioExt(data.contentType);
+            const ext = guessAudioExt(data.contentType, url);
             const assetId = assetIds[idx] || `mus_${Date.now()}_${idx}`;
             const filePath = path.join(outputDir, `${assetId}_${modelId}.${ext}`);
             fs.writeFileSync(filePath, data.buffer);
             downloaded.push({
               assetId,
               filePath,
-              mimeType: data.contentType,
+              mimeType: data.contentType || 'audio/mp4',
               sourceUrl: url
             });
             if (downloaded.length >= count) break;
@@ -481,6 +483,7 @@ async function fillMusicPromptBox(page, text, customSelectors, human) {
   const candidates = [
     customSelectors.promptSelector,
     'textarea[aria-label="Chat message"]',
+    'textarea[placeholder*="Ask Producer" i]',
     'textarea[placeholder*="Şarkını anlat" i]',
     'textarea[placeholder*="describe" i]',
     'textarea[placeholder*="music" i]',
@@ -533,6 +536,12 @@ async function clickMusicGenerate(page, customSelectors, human) {
   await page.keyboard.press('Enter');
 }
 
+function isMusicClipUrl(url) {
+  return Boolean(
+    url && /media\.flowmusic\.app\/clips\/|\.(m4a|mp3|wav|flac|ogg|aac)(\?|$)/i.test(url)
+  );
+}
+
 async function collectAudioUrls(page) {
   const urls = await page.evaluate(() => {
     const out = new Set();
@@ -540,9 +549,43 @@ async function collectAudioUrls(page) {
       const src = el.currentSrc || el.src;
       if (src) out.add(src);
     }
+    for (const entry of performance.getEntriesByType('resource')) {
+      if (
+        entry.name &&
+        /media\.flowmusic\.app\/clips\/|\.(m4a|mp3|wav|flac|ogg|aac)(\?|$)/i.test(entry.name)
+      ) {
+        out.add(entry.name);
+      }
+    }
     return [...out];
   });
   return new Set(urls);
+}
+
+async function downloadFullAudio(context, page, url) {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+    if (res.ok) {
+      const ct = res.headers.get('content-type') || '';
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length >= 20_000) return { contentType: ct, buffer: buf };
+    }
+  } catch {
+    // fallback to context.request
+  }
+
+  try {
+    const res = await context.request.get(url, { timeout: 30_000 });
+    if (res.ok()) {
+      const ct = res.headers()['content-type'] || '';
+      const buf = await res.body();
+      if (buf.length >= 20_000) return { contentType: ct, buffer: buf };
+    }
+  } catch {
+    // fallback to page fetch
+  }
+
+  return await fetchAudioViaPage(page, url);
 }
 
 async function fetchAudioViaPage(page, url) {
@@ -561,7 +604,13 @@ async function fetchAudioViaPage(page, url) {
   }
 }
 
-function guessAudioExt(contentType) {
+function guessAudioExt(contentType, url = '') {
+  const u = String(url).toLowerCase();
+  if (/\.m4a(\?|$)/.test(u)) return 'm4a';
+  if (/\.mp3(\?|$)/.test(u)) return 'mp3';
+  if (/\.wav(\?|$)/.test(u)) return 'wav';
+  if (/\.flac(\?|$)/.test(u)) return 'flac';
+  if (/\.ogg(\?|$)/.test(u)) return 'ogg';
   const ct = (contentType || '').toLowerCase();
   if (ct.includes('wav')) return 'wav';
   if (ct.includes('ogg')) return 'ogg';
