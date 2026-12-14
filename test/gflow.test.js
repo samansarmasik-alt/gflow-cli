@@ -3,8 +3,10 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { closeDb, findDuplicateAsset } from '../src/catalog.js';
 import { createHumanizer } from '../src/humanizer.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -495,5 +497,292 @@ describe('gflow CLI end-to-end', () => {
     );
     assert.equal(gen.ok, true);
     assert.equal(gen.assets[0].model, 'nano-banana-99');
+  });
+
+  it('matches full generation options, count, deleted rows beyond 5, local refs, and batch in --dedupe', () => {
+    // 1) Differing negative prompt, seed, and catalog ref ID must miss; identical options must hit
+    const basePrompt = 'Dedupe full option ceramic vase';
+    const baseImg = JSON.parse(
+      runGflow(['image', '-p', basePrompt, '-m', 'nano-banana', '-a', '1:1', '--mock', '--json']).stdout
+    );
+    assert.equal(baseImg.ok, true);
+
+    const negMiss = JSON.parse(
+      runGflow([
+        'image', '-p', basePrompt, '-m', 'nano-banana', '-a', '1:1',
+        '--negative', 'blurry, lowres', '--dedupe', '--mock', '--json'
+      ]).stdout
+    );
+    assert.equal(negMiss.cacheHit, undefined);
+    assert.notEqual(negMiss.assets[0].id, baseImg.assets[0].id);
+
+    const negHit = JSON.parse(
+      runGflow([
+        'image', '-p', basePrompt, '-m', 'nano-banana', '-a', '1:1',
+        '--negative', 'blurry, lowres', '--dedupe', '--mock', '--json'
+      ]).stdout
+    );
+    assert.equal(negHit.cacheHit, true);
+    assert.equal(negHit.assets[0].id, negMiss.assets[0].id);
+
+    const seedMiss = JSON.parse(
+      runGflow([
+        'image', '-p', basePrompt, '-m', 'nano-banana', '-a', '1:1',
+        '--seed', '777', '--dedupe', '--mock', '--json'
+      ]).stdout
+    );
+    assert.equal(seedMiss.cacheHit, undefined);
+    assert.notEqual(seedMiss.assets[0].id, baseImg.assets[0].id);
+
+    const seedHit = JSON.parse(
+      runGflow([
+        'image', '-p', basePrompt, '-m', 'nano-banana', '-a', '1:1',
+        '--seed', '777', '--dedupe', '--mock', '--json'
+      ]).stdout
+    );
+    assert.equal(seedHit.cacheHit, true);
+    assert.equal(seedHit.assets[0].id, seedMiss.assets[0].id);
+
+    const refMiss = JSON.parse(
+      runGflow([
+        'image', '-p', basePrompt, '-m', 'nano-banana', '-a', '1:1',
+        '--ref', baseImg.assets[0].id, '--dedupe', '--mock', '--json'
+      ]).stdout
+    );
+    assert.equal(refMiss.cacheHit, undefined);
+    assert.notEqual(refMiss.assets[0].id, baseImg.assets[0].id);
+
+    const refHit = JSON.parse(
+      runGflow([
+        'image', '-p', basePrompt, '-m', 'nano-banana', '-a', '1:1',
+        '--ref', baseImg.assets[0].id, '--dedupe', '--mock', '--json'
+      ]).stdout
+    );
+    assert.equal(refHit.cacheHit, true);
+    assert.equal(refHit.assets[0].id, refMiss.assets[0].id);
+
+    // Local file ref must bypass cache so it never collides with ref-free assets
+    const localRef = path.join(tmpHome, 'dedupe-local-ref.png');
+    fs.writeFileSync(localRef, Buffer.from('89504e470d0a1a0a', 'hex'));
+    const localRefRun1 = JSON.parse(
+      runGflow([
+        'image', '-p', basePrompt, '-m', 'nano-banana', '-a', '1:1',
+        '--ref', localRef, '--dedupe', '--mock', '--json'
+      ]).stdout
+    );
+    assert.equal(localRefRun1.cacheHit, undefined);
+    assert.notEqual(localRefRun1.assets[0].id, baseImg.assets[0].id);
+
+    const localRefRun2 = JSON.parse(
+      runGflow([
+        'image', '-p', basePrompt, '-m', 'nano-banana', '-a', '1:1',
+        '--ref', localRef, '--dedupe', '--mock', '--json'
+      ]).stdout
+    );
+    assert.equal(localRefRun2.cacheHit, undefined);
+    assert.notEqual(localRefRun2.assets[0].id, localRefRun1.assets[0].id);
+
+    // 2) Video duration and --no-audio differentiation
+    const vidPrompt = 'Dedupe video ocean waves';
+    const vidBase = JSON.parse(
+      runGflow([
+        'video', '-p', vidPrompt, '-m', 'veo-3.1-lite', '-d', '5',
+        '--confirm-credits', '--mock', '--json'
+      ]).stdout
+    );
+    assert.equal(vidBase.ok, true);
+
+    const vidHit = JSON.parse(
+      runGflow([
+        'video', '-p', vidPrompt, '-m', 'veo-3.1-lite', '-d', '5',
+        '--dedupe', '--mock', '--json'
+      ]).stdout
+    );
+    assert.equal(vidHit.cacheHit, true);
+    assert.equal(vidHit.creditsSpent, 0);
+    assert.equal(vidHit.assets[0].id, vidBase.assets[0].id);
+
+    const vidDurMiss = JSON.parse(
+      runGflow([
+        'video', '-p', vidPrompt, '-m', 'veo-3.1-lite', '-d', '8',
+        '--dedupe', '--confirm-credits', '--mock', '--json'
+      ]).stdout
+    );
+    assert.equal(vidDurMiss.cacheHit, undefined);
+    assert.notEqual(vidDurMiss.assets[0].id, vidBase.assets[0].id);
+
+    const vidNoAudioMiss = JSON.parse(
+      runGflow([
+        'video', '-p', vidPrompt, '-m', 'veo-3.1-lite', '-d', '5', '--no-audio',
+        '--dedupe', '--confirm-credits', '--mock', '--json'
+      ]).stdout
+    );
+    assert.equal(vidNoAudioMiss.cacheHit, undefined);
+    assert.notEqual(vidNoAudioMiss.assets[0].id, vidBase.assets[0].id);
+
+    const vidNoAudioHit = JSON.parse(
+      runGflow([
+        'video', '-p', vidPrompt, '-m', 'veo-3.1-lite', '-d', '5', '--no-audio',
+        '--dedupe', '--mock', '--json'
+      ]).stdout
+    );
+    assert.equal(vidNoAudioHit.cacheHit, true);
+    assert.equal(vidNoAudioHit.assets[0].id, vidNoAudioMiss.assets[0].id);
+
+    // 3) Music lyrics and instrumental differentiation
+    const musPrompt = 'Dedupe synthwave night drive';
+    const musBase = JSON.parse(
+      runGflow([
+        'music', '-p', musPrompt, '-d', '30', '--lyrics', 'Neon skyline',
+        '--mock', '--json'
+      ]).stdout
+    );
+    assert.equal(musBase.ok, true);
+
+    const musLyricsMiss = JSON.parse(
+      runGflow([
+        'music', '-p', musPrompt, '-d', '30', '--lyrics', 'Midnight highway',
+        '--dedupe', '--mock', '--json'
+      ]).stdout
+    );
+    assert.equal(musLyricsMiss.cacheHit, undefined);
+    assert.notEqual(musLyricsMiss.assets[0].id, musBase.assets[0].id);
+
+    const musInstMiss = JSON.parse(
+      runGflow([
+        'music', '-p', musPrompt, '-d', '30', '--lyrics', 'Neon skyline', '--instrumental',
+        '--dedupe', '--mock', '--json'
+      ]).stdout
+    );
+    assert.equal(musInstMiss.cacheHit, undefined);
+    assert.notEqual(musInstMiss.assets[0].id, musBase.assets[0].id);
+
+    const musInstHit = JSON.parse(
+      runGflow([
+        'music', '-p', musPrompt, '-d', '30', '--lyrics', 'Neon skyline', '--instrumental',
+        '--dedupe', '--mock', '--json'
+      ]).stdout
+    );
+    assert.equal(musInstHit.cacheHit, true);
+    assert.equal(musInstHit.assets[0].id, musInstMiss.assets[0].id);
+
+    // 4) Multi-item -n hits, human-readable stdout, misses for higher -n, and partial-job misses
+    const multiPrompt = 'Dedupe multi count geometric poster';
+    const multiGen = JSON.parse(
+      runGflow(['image', '-p', multiPrompt, '-n', '2', '--mock', '--json']).stdout
+    );
+    assert.equal(multiGen.assets.length, 2);
+
+    const multiHit = JSON.parse(
+      runGflow(['image', '-p', multiPrompt, '-n', '2', '--dedupe', '--mock', '--json']).stdout
+    );
+    assert.equal(multiHit.cacheHit, true);
+    assert.equal(multiHit.jobId, multiGen.jobId);
+    assert.deepEqual(
+      multiHit.assets.map((a) => a.id),
+      multiGen.assets.map((a) => a.id)
+    );
+
+    const multiHuman = runGflow(['image', '-p', multiPrompt, '-n', '2', '--dedupe', '--mock']);
+    assert.match(multiHuman.stdout, new RegExp(multiGen.assets[0].id));
+    assert.match(multiHuman.stdout, new RegExp(multiGen.assets[1].id));
+
+    const higherCountMiss = JSON.parse(
+      runGflow(['image', '-p', multiPrompt, '-n', '3', '--dedupe', '--mock', '--json']).stdout
+    );
+    assert.equal(higherCountMiss.cacheHit, undefined);
+    assert.equal(higherCountMiss.assets.length, 3);
+
+    // Partial job with fewer than requested count remaining on disk must miss
+    const partialPrompt = 'Dedupe partial job sunset';
+    const partialGen = JSON.parse(
+      runGflow(['image', '-p', partialPrompt, '-n', '2', '--mock', '--json']).stdout
+    );
+    fs.unlinkSync(partialGen.assets[1].filePath);
+    const partialMiss = JSON.parse(
+      runGflow(['image', '-p', partialPrompt, '-n', '2', '--dedupe', '--mock', '--json']).stdout
+    );
+    assert.equal(partialMiss.cacheHit, undefined);
+    assert.equal(partialMiss.assets.length, 2);
+    assert.notEqual(partialMiss.jobId, partialGen.jobId);
+
+    // 5) Scan past >5 deleted recent files to hit an older surviving asset
+    const deletedPrompt = 'Dedupe scan past six deleted rows';
+    const survivor = JSON.parse(
+      runGflow(['image', '-p', deletedPrompt, '--mock', '--json']).stdout
+    );
+    for (let i = 0; i < 6; i++) {
+      const newer = JSON.parse(
+        runGflow(['image', '-p', deletedPrompt, '--mock', '--json']).stdout
+      );
+      fs.unlinkSync(newer.assets[0].filePath);
+    }
+    const deepHit = JSON.parse(
+      runGflow(['image', '-p', deletedPrompt, '--dedupe', '--mock', '--json']).stdout
+    );
+    assert.equal(deepHit.cacheHit, true);
+    assert.equal(deepHit.assets[0].id, survivor.assets[0].id);
+
+    // 6) Batch --dedupe runs including multi-item job
+    const dedupeManifest = path.join(tmpHome, 'dedupe-batch.json');
+    fs.writeFileSync(
+      dedupeManifest,
+      JSON.stringify({
+        jobs: [
+          { key: 'pair', type: 'image', prompt: 'Batch dedupe pair artwork', count: 2, negative: 'text' },
+          { key: 'track', type: 'music', prompt: 'Batch dedupe ambient loop', instrumental: true }
+        ]
+      }),
+      'utf8'
+    );
+    const batch1 = JSON.parse(runGflow(['batch', dedupeManifest, '--dedupe', '--mock', '--json']).stdout);
+    assert.equal(batch1.ok, true);
+    assert.equal(batch1.results[0].status, 'completed');
+    assert.equal(batch1.results[0].assetIds.length, 2);
+    assert.equal(batch1.results[1].status, 'completed');
+
+    const batch2 = JSON.parse(runGflow(['batch', dedupeManifest, '--dedupe', '--mock', '--json']).stdout);
+    assert.equal(batch2.ok, true);
+    assert.equal(batch2.creditsSpent, 0);
+    assert.equal(batch2.results[0].status, 'cached');
+    assert.deepEqual(batch2.results[0].assetIds, batch1.results[0].assetIds);
+    assert.equal(batch2.results[1].status, 'cached');
+    assert.deepEqual(batch2.results[1].assetIds, batch1.results[1].assetIds);
+
+    // 7) Legacy rows with NULL ref_ids / lyrics and backward-compatible findDuplicateAsset export
+    const legacyPrompt = 'Dedupe legacy null columns test';
+    const legacyImg = JSON.parse(
+      runGflow(['image', '-p', legacyPrompt, '-m', 'nano-banana', '-a', '1:1', '--mock', '--json']).stdout
+    );
+    const db = new DatabaseSync(path.join(tmpHome, 'catalog.sqlite'));
+    try {
+      db.prepare('UPDATE assets SET ref_ids = NULL, lyrics = NULL WHERE id = ?').run(legacyImg.assets[0].id);
+    } finally {
+      db.close();
+    }
+
+    const legacyHit = JSON.parse(
+      runGflow(['image', '-p', legacyPrompt, '-m', 'nano-banana', '-a', '1:1', '--dedupe', '--mock', '--json']).stdout
+    );
+    assert.equal(legacyHit.cacheHit, true);
+    assert.equal(legacyHit.assets[0].id, legacyImg.assets[0].id);
+
+    const prevHome = process.env.GFLOW_HOME;
+    process.env.GFLOW_HOME = tmpHome;
+    try {
+      const compat = findDuplicateAsset({
+        type: 'image',
+        prompt: legacyPrompt,
+        model: 'nano-banana',
+        aspectRatio: '1:1',
+        quality: 'standard'
+      });
+      assert.ok(compat);
+      assert.equal(compat.id, legacyImg.assets[0].id);
+    } finally {
+      closeDb();
+      if (prevHome === undefined) delete process.env.GFLOW_HOME;
+      else process.env.GFLOW_HOME = prevHome;
+    }
   });
 });

@@ -266,17 +266,76 @@ export function getAsset(id) {
   return hydrateAsset(row);
 }
 
-export function findDuplicateAsset({ type, prompt, model, aspectRatio, quality }) {
+export function findDuplicateAssets({
+  type,
+  prompt,
+  negativePrompt = null,
+  model,
+  aspectRatio,
+  quality,
+  duration = null,
+  seed = null,
+  audio = true,
+  refIds = [],
+  lyrics = null,
+  instrumental = false,
+  count = 1
+} = {}) {
   const db = getDb();
+  const targetCount = Math.max(1, Number(count) || 1);
+  const normalizedRefIds = JSON.stringify(Array.isArray(refIds) ? refIds : []);
+
   const rows = db
     .prepare(
       `SELECT * FROM assets
-       WHERE type = ? AND prompt = ? AND model = ? AND aspect_ratio = ? AND quality = ?
-       ORDER BY created_at DESC LIMIT 5`
+       WHERE type = ?
+         AND prompt = ?
+         AND negative_prompt IS ?
+         AND model = ?
+         AND aspect_ratio = ?
+         AND quality = ?
+         AND duration IS ?
+         AND seed IS ?
+         AND COALESCE(audio, 1) = ?
+         AND COALESCE(ref_ids, '[]') = ?
+         AND lyrics IS ?
+         AND COALESCE(instrumental, 0) = ?
+       ORDER BY created_at DESC, id DESC`
     )
-    .all(type, prompt, model, aspectRatio, quality)
-    .map(hydrateAsset);
-  return rows.find((a) => a.fileExists) || null;
+    .all(
+      type,
+      prompt,
+      negativePrompt || null,
+      model,
+      aspectRatio,
+      quality,
+      duration ?? null,
+      seed != null ? String(seed) : null,
+      audio === false ? 0 : 1,
+      normalizedRefIds,
+      lyrics || null,
+      instrumental ? 1 : 0
+    );
+
+  const byJob = new Map();
+  for (const row of rows) {
+    const asset = hydrateAsset(row);
+    if (!asset.fileExists) continue;
+    let group = byJob.get(asset.jobId);
+    if (!group) {
+      group = [];
+      byJob.set(asset.jobId, group);
+    }
+    group.push(asset);
+    if (group.length >= targetCount) {
+      return group.slice(0, targetCount).reverse();
+    }
+  }
+  return [];
+}
+
+export function findDuplicateAsset(criteria = {}) {
+  return findDuplicateAssets({ ...criteria, count: 1 })[0] || null;
 }
 
 export function getAssetLineage(id) {

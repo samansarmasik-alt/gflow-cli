@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   createJob,
-  findDuplicateAsset,
+  findDuplicateAssets,
   getAsset,
   nextId,
   pruneExpiredAssets,
@@ -223,29 +223,51 @@ export async function executeGeneration(type, rawOpts, { silent = false } = {}) 
   }
 
   // Idempotency / Dedupe cache (--dedupe)
-  if (opts.dedupe) {
-    const cached = findDuplicateAsset({
+  const hasLocalRef =
+    refResolved.some((r) => r.assetId === null) ||
+    firstFrameResolved?.assetId === null ||
+    lastFrameResolved?.assetId === null;
+
+  if (opts.dedupe && !hasLocalRef) {
+    const cachedAssets = findDuplicateAssets({
       type,
       prompt: plan.prompt,
+      negativePrompt: plan.negativePrompt,
       model: model.id,
       aspectRatio,
-      quality
+      quality,
+      duration,
+      seed: opts.seed || null,
+      audio: plan.audio,
+      refIds: plan.refIds,
+      lyrics: opts.lyrics || null,
+      instrumental: Boolean(opts.instrumental),
+      count
     });
-    if (cached) {
+    if (cachedAssets.length === count) {
       const payload = {
         ok: true,
         cacheHit: true,
-        jobId: cached.jobId,
+        jobId: cachedAssets[0].jobId,
         creditsSpent: 0,
-        assets: [cached]
+        assets: cachedAssets
       };
       if (!silent) {
         if (opts.json) {
           printJson(payload);
-        } else {
+        } else if (cachedAssets.length === 1) {
+          const cached = cachedAssets[0];
           process.stdout.write(
             `${c('cyan', '↺ Cache hit:')} ${c('bold', cached.id)} (${cached.filePath}) — yeniden üretim atlandı (0 kredi)\n`
           );
+        } else {
+          const ids = cachedAssets.map((a) => c('bold', a.id)).join(', ');
+          process.stdout.write(
+            `${c('cyan', '↺ Cache hit:')} ${cachedAssets.length} dosya (${ids}) — yeniden üretim atlandı (0 kredi)\n`
+          );
+          for (const a of cachedAssets) {
+            process.stdout.write(`  ${c('bold', a.id)}  ${a.filePath}\n`);
+          }
         }
       }
       return payload;
