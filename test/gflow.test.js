@@ -5,6 +5,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import {
+  closeDb,
+  createJob,
+  deleteAsset,
+  exportAssets,
+  getAsset,
+  getDb,
+  listAssets,
+  pruneExpiredAssets,
+  recordAsset,
+  searchAssets
+} from '../src/catalog.js';
 import { createHumanizer } from '../src/humanizer.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -495,5 +507,272 @@ describe('gflow CLI end-to-end', () => {
     );
     assert.equal(gen.ok, true);
     assert.equal(gen.assets[0].model, 'nano-banana-99');
+  });
+
+  it('respects --limit 0 and negative limits and escapes LIKE wildcards via CLI', () => {
+    const listZero = JSON.parse(runGflow(['list', '--limit', '0', '--json']).stdout);
+    assert.equal(listZero.ok, true);
+    assert.equal(listZero.count, 0);
+    assert.deepEqual(listZero.assets, []);
+
+    const listNeg = JSON.parse(runGflow(['list', '--limit=-1', '--json']).stdout);
+    assert.equal(listNeg.ok, true);
+    assert.equal(listNeg.count, 0);
+    assert.deepEqual(listNeg.assets, []);
+
+    const searchZero = JSON.parse(runGflow(['search', 'Cappadocia', '--limit', '0', '--json']).stdout);
+    assert.equal(searchZero.ok, true);
+    assert.equal(searchZero.count, 0);
+    assert.deepEqual(searchZero.assets, []);
+
+    const searchNeg = JSON.parse(runGflow(['search', 'Cappadocia', '--limit=-1', '--json']).stdout);
+    assert.equal(searchNeg.ok, true);
+    assert.equal(searchNeg.count, 0);
+    assert.deepEqual(searchNeg.assets, []);
+
+    // Literal '%' and '_' must not match unrelated assets
+    const wildcardTag = JSON.parse(runGflow(['list', '--tag', '%', '--json']).stdout);
+    assert.equal(wildcardTag.count, 0);
+
+    const wildcardSearch = JSON.parse(runGflow(['search', '%', '--json']).stdout);
+    assert.equal(wildcardSearch.count, 0);
+  });
+});
+
+describe('catalog hardening unit tests', () => {
+  let unitHome;
+  let prevHome;
+
+  function seedAsset(overrides = {}) {
+    const job = createJob({
+      type: overrides.type || 'image',
+      prompt: overrides.prompt || 'unit test prompt',
+      model: overrides.model || 'nano-banana',
+      aspectRatio: overrides.aspectRatio || '1:1',
+      quality: overrides.quality || 'standard',
+      count: 1
+    });
+
+    const filePath = overrides.filePath ?? path.join(unitHome, `${job.id}.png`);
+    if (overrides.createFile !== false && !fs.existsSync(filePath)) {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, overrides.content ?? `content-${job.id}`);
+    }
+
+    return recordAsset({
+      jobId: job.id,
+      type: overrides.type || 'image',
+      prompt: overrides.prompt || 'unit test prompt',
+      model: overrides.model || 'nano-banana',
+      aspectRatio: overrides.aspectRatio || '1:1',
+      quality: overrides.quality || 'standard',
+      filePath,
+      tags: overrides.tags || [],
+      project: overrides.project || null,
+      expiresAt: overrides.expiresAt || null
+    });
+  }
+
+  before(() => {
+    prevHome = process.env.GFLOW_HOME;
+    unitHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-catalog-unit-'));
+    closeDb();
+    process.env.GFLOW_HOME = unitHome;
+  });
+
+  after(() => {
+    closeDb();
+    if (prevHome === undefined) {
+      delete process.env.GFLOW_HOME;
+    } else {
+      process.env.GFLOW_HOME = prevHome;
+    }
+    fs.rmSync(unitHome, { recursive: true, force: true });
+  });
+
+  it('deleteAsset deletes DB row before unlinking file and handles ENOENT gracefully', () => {
+    const asset = seedAsset({ prompt: 'db-first delete check' });
+    const db = getDb();
+
+    // Block SQLite DELETE to prove file on disk is left untouched when DB fails
+    db.exec(`
+      CREATE TRIGGER block_delete_test
+      BEFORE DELETE ON assets
+      WHEN OLD.id = '${asset.id}'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated db delete failure');
+      END;
+    `);
+    try {
+      assert.throws(() => deleteAsset(asset.id, { deleteFile: true }), /simulated db delete failure/);
+      assert.equal(fs.existsSync(asset.filePath), true);
+      assert.ok(getAsset(asset.id));
+    } finally {
+      db.exec('DROP TRIGGER IF EXISTS block_delete_test;');
+    }
+
+    // Missing file on disk (ENOENT) should still delete row and return fileDeleted: false
+    fs.unlinkSync(asset.filePath);
+    const res = deleteAsset(asset.id, { deleteFile: true });
+    assert.deepEqual(res, {
+      deleted: true,
+      id: asset.id,
+      fileDeleted: false,
+      filePath: asset.filePath
+    });
+    assert.equal(getAsset(asset.id), null);
+  });
+
+  it('pruneExpiredAssets deletes DB row before unlinking and reports DB and file failures', () => {
+    const past = new Date(Date.now() - 60_000).toISOString();
+    const dbFailAsset = seedAsset({ prompt: 'prune db fail', expiresAt: past });
+    const dirPath = path.join(unitHome, 'non-unlinkable-dir');
+    const fileFailAsset = seedAsset({
+      prompt: 'prune file fail',
+      filePath: dirPath,
+      createFile: false,
+      expiresAt: past
+    });
+    fs.mkdirSync(dirPath, { recursive: true });
+
+    const db = getDb();
+    db.exec(`
+      CREATE TRIGGER block_prune_db_fail
+      BEFORE DELETE ON assets
+      WHEN OLD.id = '${dbFailAsset.id}'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated prune db failure');
+      END;
+    `);
+
+    try {
+      const res = pruneExpiredAssets({ dryRun: false });
+      assert.equal(res.failedCount, 2);
+      assert.equal(res.failed.length, 2);
+
+      const dbErr = res.failed.find((f) => f.id === dbFailAsset.id);
+      assert.ok(dbErr);
+      assert.equal(dbErr.stage, 'db');
+      assert.match(dbErr.error, /simulated prune db failure/);
+      // File must stay untouched because DB delete failed first
+      assert.equal(fs.existsSync(dbFailAsset.filePath), true);
+      assert.ok(getAsset(dbFailAsset.id));
+
+      const fileErr = res.failed.find((f) => f.id === fileFailAsset.id);
+      assert.ok(fileErr);
+      assert.equal(fileErr.stage, 'file');
+      // DB row was deleted before unlink failed
+      assert.equal(getAsset(fileFailAsset.id), null);
+    } finally {
+      db.exec('DROP TRIGGER IF EXISTS block_prune_db_fail;');
+      deleteAsset(dbFailAsset.id, { deleteFile: true });
+    }
+  });
+
+  it('exportAssets disambiguates colliding basenames, case-only collisions, and pre-existing files', () => {
+    const a1 = seedAsset({
+      project: 'export-collision',
+      filePath: path.join(unitHome, 'dir1', 'hero.png'),
+      content: 'file-one'
+    });
+    const a2 = seedAsset({
+      project: 'export-collision',
+      filePath: path.join(unitHome, 'dir2', 'hero.png'),
+      content: 'file-two'
+    });
+    const a3 = seedAsset({
+      project: 'export-collision',
+      filePath: path.join(unitHome, 'dir3', 'HERO.PNG'),
+      content: 'file-three'
+    });
+    const a4 = seedAsset({
+      project: 'export-collision',
+      filePath: path.join(unitHome, 'dir4', 'existing.png'),
+      content: 'file-four'
+    });
+
+    const outDir = path.join(unitHome, 'export-out');
+    fs.mkdirSync(outDir, { recursive: true });
+    // Pre-populate both base name and _<id> name for a4 to force numeric suffix
+    fs.writeFileSync(path.join(outDir, 'existing.png'), 'pre-existing');
+    fs.writeFileSync(path.join(outDir, `existing_${a4.id}.png`), 'pre-existing-id');
+
+    const res = exportAssets({ outDir, project: 'export-collision' });
+    assert.equal(res.count, 4);
+
+    const manifest = JSON.parse(fs.readFileSync(res.manifestPath, 'utf8'));
+    assert.equal(manifest.count, 4);
+
+    const byId = new Map(manifest.assets.map((item) => [item.id, item]));
+    const exportedLowerNames = new Set(manifest.assets.map((item) => path.basename(item.exportedPath).toLowerCase()));
+    assert.equal(exportedLowerNames.size, 4);
+
+    assert.equal(fs.readFileSync(byId.get(a1.id).exportedPath, 'utf8'), 'file-one');
+    assert.equal(fs.readFileSync(byId.get(a2.id).exportedPath, 'utf8'), 'file-two');
+    assert.equal(fs.readFileSync(byId.get(a3.id).exportedPath, 'utf8'), 'file-three');
+    assert.equal(fs.readFileSync(byId.get(a4.id).exportedPath, 'utf8'), 'file-four');
+    assert.equal(path.basename(byId.get(a4.id).exportedPath), `existing_${a4.id}_2.png`);
+    // Pre-existing files were not overwritten
+    assert.equal(fs.readFileSync(path.join(outDir, 'existing.png'), 'utf8'), 'pre-existing');
+    assert.equal(fs.readFileSync(path.join(outDir, `existing_${a4.id}.png`), 'utf8'), 'pre-existing-id');
+  });
+
+  it('escapes LIKE wildcards in listAssets tags and searchAssets queries', () => {
+    const pctAsset = seedAsset({
+      project: 'like-test',
+      prompt: 'Save 50% today',
+      tags: ['100%']
+    });
+    seedAsset({
+      project: 'like-test',
+      prompt: 'Save 500 today',
+      tags: ['1000']
+    });
+    const underAsset = seedAsset({
+      project: 'like-test',
+      prompt: 'Code a_b pattern',
+      tags: ['a_b']
+    });
+    seedAsset({
+      project: 'like-test',
+      prompt: 'Code axb pattern',
+      tags: ['axb']
+    });
+    const slashAsset = seedAsset({
+      project: 'like-test',
+      prompt: 'Path c\\d segment',
+      tags: ['c\\d']
+    });
+
+    const pctTagged = listAssets({ project: 'like-test', tag: '100%' });
+    assert.deepEqual(pctTagged.map((a) => a.id), [pctAsset.id]);
+
+    const underTagged = listAssets({ project: 'like-test', tag: 'a_b' });
+    assert.deepEqual(underTagged.map((a) => a.id), [underAsset.id]);
+
+    const slashTagged = listAssets({ project: 'like-test', tag: 'c\\d' });
+    assert.deepEqual(slashTagged.map((a) => a.id), [slashAsset.id]);
+
+    const pctSearched = searchAssets('50%');
+    assert.deepEqual(pctSearched.map((a) => a.id), [pctAsset.id]);
+
+    const underSearched = searchAssets('a_b');
+    assert.deepEqual(underSearched.map((a) => a.id), [underAsset.id]);
+
+    const slashSearched = searchAssets('c\\d');
+    assert.deepEqual(slashSearched.map((a) => a.id), [slashAsset.id]);
+  });
+
+  it('normalizes limit and offset in listAssets and searchAssets', () => {
+    assert.deepEqual(listAssets({ limit: 0 }), []);
+    assert.deepEqual(listAssets({ limit: -1 }), []);
+    assert.ok(listAssets({ limit: undefined }).length > 0);
+    assert.ok(listAssets({ limit: Number.NaN }).length > 0);
+    assert.deepEqual(listAssets({ limit: 2, offset: -5 }).map((a) => a.id), listAssets({ limit: 2, offset: 0 }).map((a) => a.id));
+
+    assert.deepEqual(searchAssets('Save', { limit: 0 }), []);
+    assert.deepEqual(searchAssets('Save', { limit: -1 }), []);
+    assert.ok(searchAssets('Save', { limit: undefined }).length > 0);
+    assert.ok(searchAssets('Save', { limit: Number.NaN }).length > 0);
   });
 });
