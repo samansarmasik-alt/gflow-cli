@@ -5,7 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { getTypeDefaults } from '../src/config.js';
 import { createHumanizer } from '../src/humanizer.js';
+import { estimateCredits } from '../src/models.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(__dirname, '..', 'bin', 'gflow.js');
@@ -495,5 +497,149 @@ describe('gflow CLI end-to-end', () => {
     );
     assert.equal(gen.ok, true);
     assert.equal(gen.assets[0].model, 'nano-banana-99');
+  });
+
+  it('estimates credits accurately for music defaults, model-only inference, and rejects invalid CLI flags', () => {
+    // 1) gflow credits -t music --json
+    const musicDef = JSON.parse(runGflow(['credits', '-t', 'music', '--mock', '--json']).stdout);
+    assert.equal(musicDef.ok, true);
+    assert.equal(musicDef.estimate.model, 'lyria-3.5');
+    assert.equal(musicDef.estimate.type, 'music');
+    assert.equal(musicDef.estimate.quality, 'standard');
+    assert.equal(musicDef.estimate.duration, 60);
+    assert.equal(musicDef.estimate.estimatedTotalCredits, 0);
+    assert.equal(musicDef.estimate.isFree, true);
+    assert.equal(musicDef.estimate.requiresConfirmation, false);
+
+    // 2) gflow credits -m lyria-3-pro --json (model-only music type inference)
+    const musicPro = JSON.parse(runGflow(['credits', '-m', 'lyria-3-pro', '--mock', '--json']).stdout);
+    assert.equal(musicPro.ok, true);
+    assert.equal(musicPro.estimate.model, 'lyria-3-pro');
+    assert.equal(musicPro.estimate.type, 'music');
+    assert.equal(musicPro.estimate.duration, 60);
+    assert.equal(musicPro.estimate.estimatedTotalCredits, 5);
+    assert.equal(musicPro.estimate.isFree, false);
+    assert.equal(musicPro.estimate.requiresConfirmation, true);
+
+    // 3) gflow credits -m nano-banana-pro -q 4k --json (model-only image type inference)
+    const img4k = JSON.parse(
+      runGflow(['credits', '-m', 'nano-banana-pro', '-q', '4k', '--mock', '--json']).stdout
+    );
+    assert.equal(img4k.ok, true);
+    assert.equal(img4k.estimate.model, 'nano-banana-pro');
+    assert.equal(img4k.estimate.type, 'image');
+    assert.equal(img4k.estimate.quality, '4k');
+    assert.equal(img4k.estimate.duration, null);
+    assert.equal(img4k.estimate.estimatedTotalCredits, 5);
+    assert.equal(img4k.estimate.isFree, false);
+    assert.equal(img4k.estimate.requiresConfirmation, true);
+
+    // 4) Invalid CLI inputs return structured JSON errors
+    for (const badArgs of [
+      ['credits', '-t', 'video', '-d', '-10', '--mock', '--json'],
+      ['credits', '-t', 'video', '-d', '0', '--mock', '--json'],
+      ['credits', '-t', 'video', '-d', 'Infinity', '--mock', '--json'],
+      ['credits', '-t', 'music', '-d', '3', '--mock', '--json'],
+      ['credits', '-t', 'video', '-n', '1.5', '--mock', '--json'],
+      ['credits', '-t', 'video', '-n', '0', '--mock', '--json']
+    ]) {
+      const res = runGflow(badArgs, { expectFail: true });
+      assert.equal(res.code, 1);
+      const errJson = JSON.parse(res.stdout);
+      assert.equal(errJson.ok, false);
+      assert.equal(errJson.code, 'ERROR');
+      assert.ok(errJson.error.length > 0);
+    }
+
+    // 5) Unknown model without --type formats cleanly without "undefined"
+    const unknownRes = runGflow(['credits', '-m', 'nonexistent-model', '--mock', '--json'], {
+      expectFail: true
+    });
+    assert.equal(unknownRes.code, 1);
+    const unknownJson = JSON.parse(unknownRes.stdout);
+    assert.equal(unknownJson.ok, false);
+    assert.doesNotMatch(unknownJson.error, /undefined/i);
+  });
+});
+
+describe('estimateCredits & getTypeDefaults unit tests', () => {
+  it('resolves model type for untyped 4K images and computes exact credits', () => {
+    const est = estimateCredits({ modelId: 'nano-banana-pro', quality: '4k', count: 2 });
+    assert.equal(est.model, 'nano-banana-pro');
+    assert.equal(est.type, 'image');
+    assert.equal(est.quality, '4k');
+    assert.equal(est.count, 2);
+    assert.equal(est.duration, null);
+    assert.equal(est.creditsPerItem, 5);
+    assert.equal(est.estimatedTotalCredits, 10);
+    assert.equal(est.isFree, false);
+    assert.equal(est.requiresConfirmation, true);
+  });
+
+  it('uses type-specific default durations when omitted or null', () => {
+    const musicDefault = estimateCredits({ modelId: 'lyria-3.5' });
+    assert.equal(musicDefault.type, 'music');
+    assert.equal(musicDefault.duration, 60);
+    assert.equal(musicDefault.estimatedTotalCredits, 0);
+    assert.equal(musicDefault.requiresConfirmation, false);
+
+    const musicNullDuration = estimateCredits({ modelId: 'lyria-3-pro', duration: null });
+    assert.equal(musicNullDuration.type, 'music');
+    assert.equal(musicNullDuration.duration, 60);
+    assert.equal(musicNullDuration.estimatedTotalCredits, 5);
+    assert.equal(musicNullDuration.requiresConfirmation, true);
+
+    const videoDefault = estimateCredits({ modelId: 'omni-flash-1.2', duration: null });
+    assert.equal(videoDefault.type, 'video');
+    assert.equal(videoDefault.duration, 5);
+    assert.equal(videoDefault.creditsPerItem, 15);
+    assert.equal(videoDefault.estimatedTotalCredits, 15);
+    assert.equal(videoDefault.requiresConfirmation, true);
+  });
+
+  it('throws clean errors for unknown models, invalid durations, and invalid counts', () => {
+    assert.throws(
+      () => estimateCredits({ modelId: 'does-not-exist' }),
+      (err) => err instanceof Error && !/undefined/i.test(err.message)
+    );
+
+    for (const badDuration of [-10, 0, Infinity, -Infinity, NaN, 16]) {
+      assert.throws(
+        () => estimateCredits({ modelId: 'omni-flash-1.2', duration: badDuration }),
+        /Video süresi/
+      );
+    }
+
+    for (const badMusicDuration of [-10, 0, 4, 301, Infinity, NaN]) {
+      assert.throws(
+        () => estimateCredits({ modelId: 'lyria-3.5', duration: badMusicDuration }),
+        /Müzik süresi/
+      );
+    }
+
+    for (const badCount of [1.5, 0, -1, 5, Infinity, NaN, null]) {
+      assert.throws(
+        () => estimateCredits({ modelId: 'nano-banana-pro', quality: '4k', count: badCount }),
+        /Adet/
+      );
+    }
+  });
+
+  it('returns shared defaults per media type via getTypeDefaults', () => {
+    assert.deepEqual(getTypeDefaults('image'), {
+      model: 'nano-banana',
+      quality: 'standard',
+      duration: null
+    });
+    assert.deepEqual(getTypeDefaults('video'), {
+      model: 'veo-3.1-lite',
+      quality: '720p',
+      duration: 5
+    });
+    assert.deepEqual(getTypeDefaults('music'), {
+      model: 'lyria-3.5',
+      quality: 'standard',
+      duration: 60
+    });
   });
 });
