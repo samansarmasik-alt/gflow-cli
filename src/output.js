@@ -9,12 +9,16 @@ export const EXIT_CODES = {
   BROWSER_ERROR: 5
 };
 
-const useColor = () => Boolean(process.stdout.isTTY) && !process.env.NO_COLOR;
+const EXIT_CODE_NAMES = Object.fromEntries(
+  Object.entries(EXIT_CODES).map(([name, value]) => [value, name])
+);
 
-export function c(style, text) {
-  if (!useColor()) return String(text);
+const useColor = (stream = process.stdout) => Boolean(stream?.isTTY) && !process.env.NO_COLOR;
+
+export function c(style, text, stream = process.stdout) {
+  if (!useColor(stream)) return String(text);
   try {
-    return styleText(style, String(text));
+    return styleText(style, String(text), { validateStream: false });
   } catch {
     return String(text);
   }
@@ -24,13 +28,15 @@ export function printJson(payload) {
   process.stdout.write(JSON.stringify(payload, null, 2) + '\n');
 }
 
-export function printError(message, { json = false, code = 'ERROR', details = null, exitCode = EXIT_CODES.ERROR } = {}) {
+export function printError(message, { json = false, code, details = null, exitCode = EXIT_CODES.ERROR } = {}) {
+  const resolvedCode =
+    code || (exitCode !== EXIT_CODES.OK && EXIT_CODE_NAMES[exitCode]) || 'ERROR';
   if (json) {
-    printJson({ ok: false, code, error: message, ...(details ? { details } : {}) });
+    printJson({ ok: false, code: resolvedCode, error: message, ...(details ? { details } : {}) });
   } else {
-    process.stderr.write(`${c('red', '✗ Hata:')} ${message}\n`);
+    process.stderr.write(`${c('red', '✗ Hata:', process.stderr)} ${message}\n`);
     if (details?.hint) {
-      process.stderr.write(`${c('yellow', '  İpucu:')} ${details.hint}\n`);
+      process.stderr.write(`${c('yellow', '  İpucu:', process.stderr)} ${details.hint}\n`);
     }
   }
   process.exitCode = exitCode;
@@ -41,15 +47,23 @@ export function printTable(headers, rows) {
     process.stdout.write(c('gray', '(kayıt yok)\n'));
     return;
   }
-  const widths = headers.map((h, i) =>
-    Math.max(String(h).length, ...rows.map((r) => stripAnsi(String(r[i] ?? '')).length))
+  const colCount = Math.max(
+    headers.length,
+    ...rows.map((r) => (Array.isArray(r) ? r.length : 0))
+  );
+  const widths = Array.from({ length: colCount }, (_, i) =>
+    Math.max(
+      String(headers[i] ?? '').length,
+      ...rows.map((r) => stripAnsi(String(r[i] ?? '')).length)
+    )
   );
 
   const line = (cols, isHeader = false) =>
     cols
       .map((col, i) => {
         const s = String(col ?? '');
-        const pad = ' '.repeat(Math.max(0, widths[i] - stripAnsi(s).length));
+        const width = widths[i] ?? 0;
+        const pad = ' '.repeat(Math.max(0, width - stripAnsi(s).length));
         return isHeader ? c('bold', s) + pad : s + pad;
       })
       .join('  ');
