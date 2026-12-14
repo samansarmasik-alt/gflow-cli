@@ -5,6 +5,72 @@ import { c, EXIT_CODES, printError, printJson, printTable, truncate } from '../o
 import { deletePreset, getPreset, listPresets, savePreset } from '../presets.js';
 import { executeGeneration } from './generate.js';
 
+const VALID_BATCH_TYPES = new Set(['image', 'video', 'music']);
+
+function buildBatchGenerationOptions(entry, opts, { dryRun = false } = {}) {
+  const base = {
+    prompt: entry.prompt,
+    promptFile: entry.promptFile || entry.prompt_file,
+    lyrics: entry.lyrics,
+    lyricsFile: entry.lyricsFile || entry.lyrics_file,
+    instrumental: entry.instrumental,
+    preset: entry.preset,
+    negative: entry.negative,
+    model: entry.model,
+    aspect: entry.aspect || entry.aspectRatio || entry.aspect_ratio,
+    quality: entry.quality,
+    count: entry.count,
+    duration: entry.duration,
+    audio: entry.audio,
+    seed: entry.seed,
+    ref: entry.ref || entry.refs,
+    firstFrame: entry.firstFrame || entry.first_frame,
+    lastFrame: entry.lastFrame || entry.last_frame,
+    project: entry.project,
+    tag: Array.isArray(entry.tags) ? entry.tags.join(',') : entry.tag,
+    note: entry.note,
+    out: entry.out,
+    ttl: entry.ttl,
+    agentMode: entry.agentMode,
+    humanize: entry.humanize,
+    humanSeed: entry.humanSeed ?? entry.human_seed,
+    headed: opts.headed ?? entry.headed,
+    visible: entry.visible,
+    mock: Boolean(opts.mock),
+    json: true
+  };
+
+  if (dryRun) {
+    return {
+      ...base,
+      dryRun: true
+    };
+  }
+
+  return {
+    ...base,
+    dedupe: Boolean(opts.dedupe || entry.dedupe),
+    retries: opts.retries,
+    writeMeta: Boolean(opts.writeMeta || entry.writeMeta),
+    confirmCredits: Boolean(opts.confirmCredits)
+  };
+}
+
+function writeLockFileAtomic(lockPath, lockState) {
+  const tmpPath = `${lockPath}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(lockState, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmpPath, lockPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
 export function registerWorkflowCommands(program) {
   // --- PRESET COMMANDS ---
   const preset = program
@@ -152,55 +218,62 @@ export function registerWorkflowCommands(program) {
       const lockPath = `${absManifest}.lock.json`;
       let lockState = {};
       if (opts.resume && fs.existsSync(lockPath)) {
+        let parsedLock;
         try {
-          lockState = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-        } catch {
-          lockState = {};
+          parsedLock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        } catch (err) {
+          return printError(
+            `Lock dosyası okunamadı veya geçersiz JSON içeriyor (${lockPath}): ${err.message}`,
+            { json: opts.json }
+          );
         }
+        if (!parsedLock || typeof parsedLock !== 'object' || Array.isArray(parsedLock)) {
+          return printError(
+            `Lock dosyası geçersiz biçimde (${lockPath}): JSON nesnesi bekleniyor.`,
+            { json: opts.json }
+          );
+        }
+        lockState = parsedLock;
       }
 
       // 1) Ön doğrulama & toplam kredi hesabı (tüm satırlar için dry-run)
       const plans = [];
+      const seenKeys = new Set();
       let totalEstimatedCredits = 0;
       let anyRequiresConfirm = false;
 
       for (let i = 0; i < items.length; i++) {
+        if (!items[i] || typeof items[i] !== 'object' || Array.isArray(items[i])) {
+          return printError(`Manifest satır ${i + 1} geçersiz: her iş bir JSON nesnesi olmalıdır.`, {
+            json: opts.json
+          });
+        }
         const entry = { ...defaults, ...items[i] };
-        const key = entry.key || entry.id || `row_${i + 1}`;
+        const key = String(entry.key || entry.id || `row_${i + 1}`);
+        if (seenKeys.has(key)) {
+          return printError(
+            `Manifest satır ${i + 1} (${key}) geçersiz: yinelenen key "${key}". Her satır benzersiz bir key değerine sahip olmalıdır.`,
+            { json: opts.json }
+          );
+        }
+        seenKeys.add(key);
+
+        const rawType = entry.type;
+        const type = rawType === undefined || rawType === null ? 'image' : rawType;
+        if (typeof type !== 'string' || !VALID_BATCH_TYPES.has(type)) {
+          return printError(
+            `Manifest satır ${i + 1} (${key}) geçersiz: bilinmeyen type "${rawType}". Yalnızca image, video veya music desteklenir.`,
+            { json: opts.json }
+          );
+        }
+
         if (opts.resume && lockState[key]?.ok) {
           plans.push({ key, skipped: true, reason: 'resumed', previousAssets: lockState[key].assetIds });
           continue;
         }
-        const type = entry.type === 'video' ? 'video' : entry.type === 'music' ? 'music' : 'image';
         const dryRes = await executeGeneration(
           type,
-          {
-            prompt: entry.prompt,
-            promptFile: entry.promptFile || entry.prompt_file,
-            lyrics: entry.lyrics,
-            lyricsFile: entry.lyricsFile || entry.lyrics_file,
-            instrumental: entry.instrumental,
-            preset: entry.preset,
-            negative: entry.negative,
-            model: entry.model,
-            aspect: entry.aspect || entry.aspectRatio || entry.aspect_ratio,
-            quality: entry.quality,
-            count: entry.count,
-            duration: entry.duration,
-            ref: entry.ref || entry.refs,
-            firstFrame: entry.firstFrame || entry.first_frame,
-            lastFrame: entry.lastFrame || entry.last_frame,
-            project: entry.project,
-            tag: Array.isArray(entry.tags) ? entry.tags.join(',') : entry.tag,
-            note: entry.note,
-            out: entry.out,
-            ttl: entry.ttl,
-            agentMode: entry.agentMode,
-            headed: opts.headed ?? entry.headed,
-            dryRun: true,
-            mock: opts.mock,
-            json: true
-          },
+          buildBatchGenerationOptions(entry, opts, { dryRun: true }),
           { silent: true }
         );
 
@@ -276,36 +349,7 @@ export function registerWorkflowCommands(program) {
 
         const res = await executeGeneration(
           item.type,
-          {
-            prompt: entry.prompt,
-            promptFile: entry.promptFile || entry.prompt_file,
-            lyrics: entry.lyrics,
-            lyricsFile: entry.lyricsFile || entry.lyrics_file,
-            instrumental: entry.instrumental,
-            preset: entry.preset,
-            negative: entry.negative,
-            model: entry.model,
-            aspect: entry.aspect || entry.aspectRatio || entry.aspect_ratio,
-            quality: entry.quality,
-            count: entry.count,
-            duration: entry.duration,
-            ref: entry.ref || entry.refs,
-            firstFrame: entry.firstFrame || entry.first_frame,
-            lastFrame: entry.lastFrame || entry.last_frame,
-            project: entry.project,
-            tag: Array.isArray(entry.tags) ? entry.tags.join(',') : entry.tag,
-            note: entry.note,
-            out: entry.out,
-            ttl: entry.ttl,
-            agentMode: entry.agentMode,
-            headed: opts.headed ?? entry.headed,
-            dedupe: Boolean(opts.dedupe || entry.dedupe),
-            retries: opts.retries,
-            writeMeta: Boolean(opts.writeMeta || entry.writeMeta),
-            confirmCredits: Boolean(opts.confirmCredits),
-            mock: Boolean(opts.mock),
-            json: true
-          },
+          buildBatchGenerationOptions(entry, opts),
           { silent: true }
         );
 
@@ -319,7 +363,7 @@ export function registerWorkflowCommands(program) {
             assetIds,
             cacheHit: Boolean(res.cacheHit)
           };
-          fs.writeFileSync(lockPath, JSON.stringify(lockState, null, 2) + '\n', 'utf8');
+          writeLockFileAtomic(lockPath, lockState);
           results.push({ key: item.key, status: res.cacheHit ? 'cached' : 'completed', assetIds });
         } else {
           failed++;

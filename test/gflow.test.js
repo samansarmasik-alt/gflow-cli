@@ -496,4 +496,198 @@ describe('gflow CLI end-to-end', () => {
     assert.equal(gen.ok, true);
     assert.equal(gen.assets[0].model, 'nano-banana-99');
   });
+
+  it('emits a single valid JSON error object for all batch dry-run validation failures and preserves direct command errors', () => {
+    const cases = [
+      {
+        name: 'invalid model',
+        job: { key: 'bad-model', prompt: 'Test prompt', model: 'nonexistent-model' },
+        match: /nonexistent-model/
+      },
+      {
+        name: 'invalid aspect',
+        job: { key: 'bad-aspect', prompt: 'Test prompt', aspect: '99:99' },
+        match: /99:99/
+      },
+      {
+        name: 'invalid quality',
+        job: { key: 'bad-quality', prompt: 'Test prompt', quality: '8k-ultra' },
+        match: /8k-ultra/
+      },
+      {
+        name: 'invalid count',
+        job: { key: 'bad-count', prompt: 'Test prompt', count: 99 },
+        match: /--count/
+      },
+      {
+        name: 'invalid video duration',
+        job: { key: 'bad-vid-dur', type: 'video', prompt: 'Test video', duration: 999 },
+        match: /--duration/
+      },
+      {
+        name: 'invalid music duration',
+        job: { key: 'bad-mus-dur', type: 'music', prompt: 'Test music', duration: 2 },
+        match: /--duration/
+      },
+      {
+        name: 'missing ref',
+        job: { key: 'bad-ref', prompt: 'Test ref', ref: path.join(tmpHome, 'does-not-exist.png') },
+        match: /does-not-exist\.png/
+      },
+      {
+        name: 'invalid ttl',
+        job: { key: 'bad-ttl', prompt: 'Test ttl', ttl: 'not-a-duration' },
+        match: /not-a-duration/
+      }
+    ];
+
+    for (const tc of cases) {
+      const manifestPath = path.join(tmpHome, `invalid-${tc.job.key}.json`);
+      fs.writeFileSync(manifestPath, JSON.stringify({ jobs: [tc.job] }), 'utf8');
+      const res = runGflow(['batch', manifestPath, '--dry-run', '--mock', '--json'], { expectFail: true });
+      assert.notEqual(res.code, 0, `${tc.name} should exit non-zero`);
+      const parsed = JSON.parse(res.stdout);
+      assert.equal(parsed.ok, false, `${tc.name} should return ok: false`);
+      assert.match(parsed.error, new RegExp(tc.job.key), `${tc.name} should mention failing key`);
+      assert.match(parsed.error, tc.match, `${tc.name} should include specific validation reason`);
+    }
+
+    // Direct non-silent command validation behavior remains unchanged
+    const directRes = runGflow(
+      ['image', '-p', 'Direct bad model', '-m', 'nonexistent-model', '--mock', '--json'],
+      { expectFail: true }
+    );
+    assert.notEqual(directRes.code, 0);
+    const directJson = JSON.parse(directRes.stdout);
+    assert.equal(directJson.ok, false);
+    assert.match(directJson.error, /nonexistent-model/);
+  });
+
+  it('fails closed on corrupt or non-object .lock.json during --resume and writes lock files atomically', () => {
+    const manifestPath = path.join(tmpHome, 'lock-hardening.json');
+    const lockPath = `${manifestPath}.lock.json`;
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        jobs: [{ key: 'lock-job-1', prompt: 'Atomic lock test image' }]
+      }),
+      'utf8'
+    );
+
+    const beforeStats = JSON.parse(runGflow(['stats', '--json']).stdout).stats;
+
+    for (const badContent of ['{"lock-job-1": {"ok": tru', '[]', 'null', '"corrupt"']) {
+      fs.writeFileSync(lockPath, badContent, 'utf8');
+      const res = runGflow(['batch', manifestPath, '--resume', '--mock', '--json'], { expectFail: true });
+      assert.notEqual(res.code, 0);
+      const parsed = JSON.parse(res.stdout);
+      assert.equal(parsed.ok, false);
+      assert.ok(parsed.error.includes(lockPath), 'error should report lock file path');
+
+      const afterFailStats = JSON.parse(runGflow(['stats', '--json']).stdout).stats;
+      assert.equal(afterFailStats.totalImages, beforeStats.totalImages, 'zero jobs should execute on corrupt lock');
+    }
+
+    fs.unlinkSync(lockPath);
+    const runRes = JSON.parse(runGflow(['batch', manifestPath, '--mock', '--json']).stdout);
+    assert.equal(runRes.ok, true);
+    assert.equal(runRes.completed, 1);
+    assert.ok(fs.existsSync(lockPath));
+    assert.equal(fs.existsSync(`${lockPath}.tmp`), false, 'no leftover .tmp file after atomic write');
+    const lockData = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    assert.equal(lockData['lock-job-1'].ok, true);
+  });
+
+  it('rejects unknown manifest entry.type and duplicate keys during batch pre-validation', () => {
+    const beforeStats = JSON.parse(runGflow(['stats', '--json']).stdout).stats;
+
+    const badTypeManifest = path.join(tmpHome, 'bad-type.json');
+    fs.writeFileSync(
+      badTypeManifest,
+      JSON.stringify({
+        jobs: [{ key: 'bad-type-row', type: 'audio', prompt: 'Should be rejected' }]
+      }),
+      'utf8'
+    );
+    const badTypeRes = runGflow(['batch', badTypeManifest, '--mock', '--json'], { expectFail: true });
+    assert.notEqual(badTypeRes.code, 0);
+    const badTypeJson = JSON.parse(badTypeRes.stdout);
+    assert.equal(badTypeJson.ok, false);
+    assert.match(badTypeJson.error, /bad-type-row/);
+    assert.match(badTypeJson.error, /audio/);
+
+    const dupKeyManifest = path.join(tmpHome, 'dup-key.json');
+    fs.writeFileSync(
+      dupKeyManifest,
+      JSON.stringify({
+        jobs: [
+          { key: 'dup-row', prompt: 'First row' },
+          { id: 'dup-row', prompt: 'Second row with colliding key' }
+        ]
+      }),
+      'utf8'
+    );
+    const dupKeyRes = runGflow(['batch', dupKeyManifest, '--mock', '--json'], { expectFail: true });
+    assert.notEqual(dupKeyRes.code, 0);
+    const dupKeyJson = JSON.parse(dupKeyRes.stdout);
+    assert.equal(dupKeyJson.ok, false);
+    assert.match(dupKeyJson.error, /dup-row/);
+
+    const afterStats = JSON.parse(runGflow(['stats', '--json']).stdout).stats;
+    assert.equal(afterStats.totalImages, beforeStats.totalImages, 'no jobs executed on invalid manifest');
+  });
+
+  it('forwards audio, seed, humanize, humanSeed/human_seed, and visible in batch dry-run and execution', () => {
+    const manifestPath = path.join(tmpHome, 'advanced-options.json');
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        jobs: [
+          {
+            key: 'adv-img',
+            type: 'image',
+            prompt: 'Advanced image options test',
+            seed: 'seed-1234',
+            humanize: false,
+            humanSeed: 777111,
+            visible: true
+          },
+          {
+            key: 'adv-vid',
+            type: 'video',
+            prompt: 'Advanced video options test',
+            model: 'veo-3.1-lite',
+            audio: false,
+            human_seed: 888222,
+            visible: true
+          }
+        ]
+      }),
+      'utf8'
+    );
+
+    const dry = JSON.parse(runGflow(['batch', manifestPath, '--dry-run', '--mock', '--json']).stdout);
+    assert.equal(dry.ok, true);
+    const imgPlan = dry.plans.find((p) => p.key === 'adv-img').plan;
+    const vidPlan = dry.plans.find((p) => p.key === 'adv-vid').plan;
+    assert.equal(imgPlan.headless, false);
+    assert.equal(imgPlan.humanize, false);
+    assert.equal(imgPlan.humanSeed, 777111);
+    assert.equal(vidPlan.audio, false);
+    assert.equal(vidPlan.headless, false);
+    assert.equal(vidPlan.humanSeed, 888222);
+
+    const execRes = JSON.parse(
+      runGflow(['batch', manifestPath, '--confirm-credits', '--mock', '--json']).stdout
+    );
+    assert.equal(execRes.ok, true);
+    assert.equal(execRes.completed, 2);
+
+    const imgAssetId = execRes.results.find((r) => r.key === 'adv-img').assetIds[0];
+    const vidAssetId = execRes.results.find((r) => r.key === 'adv-vid').assetIds[0];
+    const imgShow = JSON.parse(runGflow(['show', imgAssetId, '--json']).stdout);
+    const vidShow = JSON.parse(runGflow(['show', vidAssetId, '--json']).stdout);
+    assert.equal(imgShow.asset.seed, 'seed-1234');
+    assert.equal(vidShow.asset.audio, false);
+  });
 });
