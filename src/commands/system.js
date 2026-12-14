@@ -130,19 +130,23 @@ export function registerSystemCommands(program) {
     .description('Tüm ayarları ve dosya yollarını gösterir')
     .option('--json', 'JSON çıktı ver')
     .action((opts) => {
-      const cfg = loadConfig();
-      const paths = getPaths();
-      if (opts.json) {
-        return printJson({ ok: true, config: cfg, paths });
+      try {
+        const cfg = loadConfig();
+        const paths = getPaths();
+        if (opts.json) {
+          return printJson({ ok: true, config: cfg, paths });
+        }
+        process.stdout.write(`${c('bold', 'Ayarlar')}\n`);
+        for (const [k, v] of Object.entries(cfg)) {
+          process.stdout.write(`  ${c('cyan', k.padEnd(22))}: ${JSON.stringify(v)}\n`);
+        }
+        process.stdout.write(`\n${c('bold', 'Yollar')}\n`);
+        process.stdout.write(`  Home     : ${paths.home}\n`);
+        process.stdout.write(`  Katalog  : ${paths.dbFile}\n`);
+        process.stdout.write(`  Çıktılar : ${paths.outputRoot}\n`);
+      } catch (err) {
+        printError(err.message, { json: opts.json });
       }
-      process.stdout.write(`${c('bold', 'Ayarlar')}\n`);
-      for (const [k, v] of Object.entries(cfg)) {
-        process.stdout.write(`  ${c('cyan', k.padEnd(22))}: ${JSON.stringify(v)}\n`);
-      }
-      process.stdout.write(`\n${c('bold', 'Yollar')}\n`);
-      process.stdout.write(`  Home     : ${paths.home}\n`);
-      process.stdout.write(`  Katalog  : ${paths.dbFile}\n`);
-      process.stdout.write(`  Çıktılar : ${paths.outputRoot}\n`);
     });
 
   configCmd
