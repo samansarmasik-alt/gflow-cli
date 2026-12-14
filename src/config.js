@@ -35,6 +35,15 @@ export const DEFAULT_CONFIG = {
   outputDir: null // defaults to <home>/outputs
 };
 
+export function validateCdpPort(port) {
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(
+      `Geçersiz cdpPort değeri: ${JSON.stringify(port)}. 1 ile 65535 arasında bir tam sayı olmalıdır.`
+    );
+  }
+  return port;
+}
+
 export function getHomeDir() {
   return process.env.GFLOW_HOME
     ? path.resolve(process.env.GFLOW_HOME)
@@ -51,6 +60,7 @@ export function getPaths() {
   return {
     home,
     configFile: path.join(home, 'config.json'),
+    cdpSessionFile: path.join(home, 'cdp-session.json'),
     dbFile: path.join(home, 'catalog.sqlite'),
     profileDir: path.join(home, 'chrome-profile'),
     selectorsFile: path.join(home, 'selectors.json'),
@@ -86,13 +96,16 @@ function readRawConfig(home) {
 export function loadConfig() {
   const p = ensureDirs();
   const saved = readRawConfig(p.home);
-  return { ...DEFAULT_CONFIG, ...saved };
+  const cfg = { ...DEFAULT_CONFIG, ...saved };
+  cfg.cdpPort = validateCdpPort(cfg.cdpPort);
+  return cfg;
 }
 
 export function saveConfig(patch) {
   const p = ensureDirs();
-  const current = loadConfig();
-  const next = { ...current, ...patch };
+  const saved = readRawConfig(p.home);
+  const next = { ...DEFAULT_CONFIG, ...saved, ...patch };
+  next.cdpPort = validateCdpPort(next.cdpPort);
   const tmp = `${p.configFile}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8');
   fs.renameSync(tmp, p.configFile);
@@ -107,7 +120,13 @@ export function setConfigKey(key, rawValue) {
   }
   let value = rawValue;
   const def = DEFAULT_CONFIG[key];
-  if (typeof def === 'number') {
+  if (key === 'cdpPort') {
+    const parsed =
+      typeof rawValue === 'string' && /^\d+$/.test(rawValue.trim())
+        ? Number(rawValue.trim())
+        : rawValue;
+    value = validateCdpPort(parsed);
+  } else if (typeof def === 'number') {
     value = Number(rawValue);
     if (!Number.isFinite(value)) throw new Error(`"${key}" sayı olmalıdır.`);
   } else if (typeof def === 'boolean') {
