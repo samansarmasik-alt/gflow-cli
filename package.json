@@ -7,7 +7,11 @@
     "gflow": "./bin/gflow.js"
   },
   "scripts": {
-    "test": "node --test test/gflow.test.js",
+    "lint": "eslint bin src test",
+    "test": "node --test test/unit/*.test.js test/gflow.test.js",
+    "test:unit": "node --test test/unit/*.test.js",
+    "test:e2e": "node --test test/gflow.test.js",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-exclude='src/browser.js' --test-coverage-exclude='src/flow-driver.js' --test-coverage-exclude='src/music-driver.js' --test-coverage-exclude='test/**' --test-coverage-lines=80 --test-coverage-branches=65 test/unit/*.test.js test/gflow.test.js",
     "start": "node ./bin/gflow.js"
   },
   "keywords": [
@@ -27,5 +31,9 @@
   "dependencies": {
     "commander": "^13.1.0",
     "playwright-core": "^1.51.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0"
   }
 }
