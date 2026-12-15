@@ -243,8 +243,13 @@ export function registerSystemCommands(program) {
         profileExists: fs.existsSync(paths.profileDir)
       };
 
+      const healthy = report.chromeFound && report.catalogOk;
+      if (!healthy) {
+        process.exitCode = EXIT_CODES.ERROR;
+      }
+
       if (opts.json) {
-        return printJson({ ok: report.chromeFound && report.catalogOk, report });
+        return printJson({ ok: healthy, report });
       }
 
       const mark = (ok) => (ok ? c('green', '✓') : c('red', '✗'));
