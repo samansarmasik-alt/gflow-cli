@@ -3,6 +3,7 @@ import path from 'node:path';
 import { connectToFlowPage, launchManagedChrome } from './browser.js';
 import { ensureDirs, loadConfig } from './config.js';
 import { clearInputField, createHumanizer } from './humanizer.js';
+import { createMediaCaptureController } from './media-capture.js';
 import { resolveModel, saveCachedModels, slugifyModelName } from './models.js';
 
 // Geçerli minimal 1x1 PNG (mock/test modu için)
@@ -558,138 +559,34 @@ export async function runGeneration(spec) {
 
     // Üretim öncesi mevcut medya URL'lerini (tüm boyut varyantlarıyla) snapshot al
     await new Promise((r) => setTimeout(r, uploads.length > 0 ? 5500 : 800));
-    const existingMedia = await collectMediaUrls(conn.page, type, { includeAll: true });
-    const capturedBuffers = [];
-    let clickedAt = 0;
     const minGenElapsedMs = uploads.length > 0 ? 7500 : 3500;
-
-    const responseHandler = async (res) => {
-      try {
-        const ct = (res.headers()['content-type'] || '').toLowerCase();
-        const isTargetMedia =
-          (type === 'image' && /^image\/(png|jpeg|jpg|webp)/.test(ct)) ||
-          (type === 'video' && /^video\/(mp4|webm)/.test(ct));
-        if (!isTargetMedia) return;
-        const url = res.url();
-        const key = normalizeMediaKey(url);
-        if (existingMedia.has(key)) return;
-        if (isUiAssetUrl(url)) return;
-        // Tıklamadan önceki veya ilk saniyelerdeki lazy-load/referans görsellerini yoksay
-        if (!clickedAt || Date.now() - clickedAt < minGenElapsedMs) {
-          existingMedia.add(key);
-          return;
-        }
-        const cl = Number(res.headers()['content-length'] || 0);
-        if (cl > 0 && cl < 40_000) return;
-        const body = await res.body();
-        if (body.length >= 40_000) {
-          capturedBuffers.push({ url, key, contentType: ct, buffer: body });
-        }
-      } catch {
-        // ignore
-      }
-    };
-
-    conn.page.on('response', responseHandler);
-
-    onProgress('Üretim başlatılıyor...');
-    clickedAt = Date.now();
-    await clickGenerateButton(conn.page, customSelectors, human);
-
     const timeoutMs = type === 'video' ? cfg.videoTimeoutMs : cfg.generationTimeoutMs;
-    const deadline = Date.now() + timeoutMs;
-    const downloaded = [];
-    const seenKeys = new Set(existingMedia);
 
-    onProgress(`Çıktılar bekleniyor (hedef: ${count} adet)...`);
-    while (Date.now() < deadline && downloaded.length < count) {
-      while (capturedBuffers.length > 0 && downloaded.length < count) {
-        const item = capturedBuffers.shift();
-        if (seenKeys.has(item.key)) continue;
-        seenKeys.add(item.key);
-        const idx = downloaded.length;
-        const ext = guessExtension(item.contentType, type);
-        const assetId = assetIds[idx] || `${type === 'video' ? 'vid' : 'img'}_${Date.now()}_${idx}`;
-        const safeAspect = aspectRatio.replace(':', 'x');
-        const fileName = `${assetId}_${safeAspect}_${modelId}.${ext}`;
-        const filePath = path.join(outputDir, fileName);
-        fs.writeFileSync(filePath, item.buffer);
-        downloaded.push({
-          assetId,
-          filePath,
-          mimeType: item.contentType,
-          sourceUrl: item.url
-        });
-      }
-
-      if (downloaded.length >= count) break;
-
-      // İlk saniyeler dolduktan sonra DOM'a düşen yeni img/video elementlerini kontrol et
-      if (Date.now() - clickedAt >= minGenElapsedMs) {
-        const currentMedia = await collectMediaUrls(conn.page, type, { includeAll: false, returnRaw: true });
-        for (const url of currentMedia) {
-          const key = normalizeMediaKey(url);
-          if (seenKeys.has(key)) continue;
-          const data = await fetchMediaViaPage(conn.page, url);
-          if (data && data.buffer.length >= 35_000) {
-            seenKeys.add(key);
-            const idx = downloaded.length;
-            const ext = guessExtension(data.contentType, type);
-            const assetId = assetIds[idx] || `${type === 'video' ? 'vid' : 'img'}_${Date.now()}_${idx}`;
-            const safeAspect = aspectRatio.replace(':', 'x');
-            const fileName = `${assetId}_${safeAspect}_${modelId}.${ext}`;
-            const filePath = path.join(outputDir, fileName);
-            fs.writeFileSync(filePath, data.buffer);
-            downloaded.push({
-              assetId,
-              filePath,
-              mimeType: data.contentType,
-              sourceUrl: url
-            });
-            if (downloaded.length >= count) break;
-          }
-        }
-      }
-
-      await new Promise((r) => setTimeout(r, 1500));
-    }
-
-    conn.page.off('response', responseHandler);
+    const downloaded = await captureFlowMediaOnPage({
+      page: conn.page,
+      type,
+      modelId,
+      aspectRatio,
+      count,
+      outputDir,
+      assetIds,
+      timeoutMs,
+      domPollDelayMs: minGenElapsedMs,
+      onProgress,
+      clickGenerate: () => clickGenerateButton(conn.page, customSelectors, human)
+    });
 
     // 2K/4K: Flow'da yükseltme üretim ayarı değil, indirme menüsündeki "Yükseltilmiş" varyantıdır.
     // Üretim biter, ardından görselin detay sayfası açılıp yükseltilmiş dosya indirilir.
     if (type === 'image' && (quality === '2k' || quality === '4k') && downloaded.length > 0) {
       const tier = quality === '4k' ? '4K' : '2K';
       onProgress(`${tier} yükseltilmiş görsel alınıyor...`);
-      for (const item of downloaded) {
-        const originalPath = item.filePath;
-        try {
-          const opened = await openAssetDetailByUrl(conn.page, item.sourceUrl, human);
-          if (!opened) continue;
-          const result = await downloadUpscaledAsset(conn.page, {
-            tier,
-            targetPath: originalPath,
-            human
-          });
-          if (result) {
-            item.filePath = result.filePath;
-            item.mimeType = /\.png$/i.test(result.filePath) ? 'image/png' : 'image/jpeg';
-            item.upscaled = true;
-            if (path.resolve(result.filePath) !== path.resolve(originalPath)) {
-              try {
-                fs.unlinkSync(originalPath);
-              } catch {
-                // önizleme silinemezse sorun değil
-              }
-            }
-          }
-        } catch {
-          // yükseltme başarısızsa önizleme dosyası korunur
-        } finally {
-          await conn.page.goBack({ timeout: 15_000 }).catch(() => {});
-          await new Promise((r) => setTimeout(r, 1200));
-        }
-      }
+      await upscaleDownloadedAssetsOnPage({
+        page: conn.page,
+        downloaded,
+        tier,
+        human
+      });
     }
 
     if (downloaded.length === 0) {
@@ -718,6 +615,170 @@ export async function runGeneration(spec) {
   } finally {
     await conn.disconnect();
   }
+}
+
+export async function captureFlowMediaOnPage({
+  page,
+  type,
+  modelId,
+  aspectRatio,
+  count = 1,
+  outputDir,
+  assetIds = [],
+  timeoutMs = 120_000,
+  domPollDelayMs = 3500,
+  pollIntervalMs = 1500,
+  maxAttempts = 3,
+  maxKeyAttempts = null,
+  retryCooldownMs = 3000,
+  onProgress = () => {},
+  clickGenerate,
+  collectMedia = collectMediaUrls,
+  fetchMedia = fetchMediaViaPage,
+  writeFile = fs.writeFileSync,
+  now = () => Date.now(),
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+}) {
+  const existingMedia = await collectMedia(page, type, { includeAll: true });
+  const controller = createMediaCaptureController({
+    page,
+    baselineKeys: existingMedia,
+    normalizeKey: normalizeMediaKey,
+    matchResponse: (res) => {
+      const ct = String(res.headers?.()?.['content-type'] || '').toLowerCase();
+      const isTargetMedia =
+        (type === 'image' && /^image\/(png|jpeg|jpg|webp)/.test(ct)) ||
+        (type === 'video' && /^video\/(mp4|webm)/.test(ct));
+      if (!isTargetMedia) return false;
+      const url = typeof res.url === 'function' ? res.url() : '';
+      return !isUiAssetUrl(url);
+    },
+    extractPayload: async (res, { url, key, contentType, headers }) => {
+      const cl = Number(headers['content-length'] || 0);
+      if (cl > 0 && cl < 40_000) return null;
+      const body = await res.body();
+      if (!body || body.length < 40_000) return null;
+      return { url, key, contentType, buffer: body };
+    },
+    maxAttempts,
+    maxKeyAttempts,
+    retryCooldownMs,
+    now
+  });
+
+  return await controller.withCapture(async () => {
+    onProgress('Üretim başlatılıyor...');
+    controller.markClick();
+    await clickGenerate();
+
+    const deadline = now() + timeoutMs;
+    const downloaded = [];
+
+    const saveMedia = ({ url, key, contentType, buffer }) => {
+      const idx = downloaded.length;
+      const ext = guessExtension(contentType, type);
+      const assetId = assetIds[idx] || `${type === 'video' ? 'vid' : 'img'}_${now()}_${idx}`;
+      const safeAspect = aspectRatio.replace(':', 'x');
+      const fileName = `${assetId}_${safeAspect}_${modelId}.${ext}`;
+      const filePath = path.join(outputDir, fileName);
+      writeFile(filePath, buffer);
+      controller.markCaptured(key || url);
+      downloaded.push({
+        assetId,
+        filePath,
+        mimeType: contentType,
+        sourceUrl: url
+      });
+    };
+
+    onProgress(`Çıktılar bekleniyor (hedef: ${count} adet)...`);
+    while (now() < deadline && downloaded.length < count) {
+      const ready = controller.drainReadyCandidates(now());
+      for (const item of ready) {
+        if (downloaded.length >= count) break;
+        if (controller.isCaptured(item.key)) continue;
+        saveMedia(item);
+      }
+
+      if (downloaded.length >= count) break;
+
+      // İlk saniyeler dolduktan sonra DOM'a düşen yeni img/video elementlerini kontrol et
+      if (now() - controller.getClickedAt() >= domPollDelayMs) {
+        const currentMedia = await collectMedia(page, type, { includeAll: false, returnRaw: true });
+        for (const url of currentMedia) {
+          if (!controller.canAttempt(url, now())) continue;
+          const data = await fetchMedia(page, url);
+          if (data && data.buffer && data.buffer.length >= 35_000) {
+            saveMedia({
+              url,
+              key: normalizeMediaKey(url),
+              contentType: data.contentType,
+              buffer: data.buffer
+            });
+            if (downloaded.length >= count) break;
+          } else {
+            controller.recordFailure(url, {
+              currentTime: now(),
+              reason: data ? 'undersized' : 'fetch_failed'
+            });
+          }
+        }
+      }
+
+      if (downloaded.length >= count) break;
+      await sleep(pollIntervalMs);
+    }
+
+    return downloaded;
+  });
+}
+
+export async function upscaleDownloadedAssetsOnPage({
+  page,
+  downloaded,
+  tier,
+  human = null,
+  openAssetDetail = openAssetDetailByUrl,
+  downloadUpscaled = downloadUpscaledAsset,
+  unlinkFile = fs.unlinkSync,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+}) {
+  for (const item of downloaded) {
+    const originalPath = item.filePath;
+    const wasOnEditRoute = /\/edit\//.test(String(page.url?.() || ''));
+    let opened = false;
+    try {
+      opened = Boolean(await openAssetDetail(page, item.sourceUrl, human));
+      if (!opened) continue;
+      const result = await downloadUpscaled(page, {
+        tier,
+        targetPath: originalPath,
+        human
+      });
+      if (result) {
+        item.filePath = result.filePath;
+        item.mimeType = /\.png$/i.test(result.filePath) ? 'image/png' : 'image/jpeg';
+        item.upscaled = true;
+        if (path.resolve(result.filePath) !== path.resolve(originalPath)) {
+          try {
+            unlinkFile(originalPath);
+          } catch {
+            // önizleme silinemezse sorun değil
+          }
+        }
+      }
+    } catch {
+      // yükseltme başarısızsa önizleme dosyası korunur
+    } finally {
+      const navigatedToEdit =
+        opened || (!wasOnEditRoute && /\/edit\//.test(String(page.url?.() || '')));
+      if (navigatedToEdit) {
+        await page.goBack({ timeout: 15_000 }).catch(() => {});
+        await sleep(1200);
+      }
+    }
+  }
+  return downloaded;
 }
 
 function runMockGeneration({ type, modelId, aspectRatio, count, outputDir, assetIds, estimatedCredits }) {
