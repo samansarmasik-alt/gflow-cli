@@ -5,6 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { Command } from 'commander';
+import { registerAuthCommands } from '../src/commands/auth.js';
+import { EXIT_CODES, printError, printTable } from '../src/output.js';
 import { promisify } from 'node:util';
 import {
   closeDb,
@@ -18,9 +21,9 @@ import {
   recordAsset,
   searchAssets
 } from '../src/catalog.js';
-import { loadConfig, setConfigKey, writeJsonAtomic } from '../src/config.js';
+import { getTypeDefaults, loadConfig, setConfigKey, writeJsonAtomic } from '../src/config.js';
 import { createHumanizer } from '../src/humanizer.js';
-import { loadCachedModels, saveCachedModels } from '../src/models.js';
+import { estimateCredits, loadCachedModels, saveCachedModels } from '../src/models.js';
 import { deletePreset, getPreset, savePreset } from '../src/presets.js';
 
 const execFileAsync = promisify(execFile);
@@ -93,10 +96,12 @@ describe('gflow CLI end-to-end', () => {
   });
 
   it('runs doctor and detects Node + SQLite catalog', () => {
-    const res = runGflow(['doctor', '--json']);
+    const res = runGflow(['doctor', '--json'], { expectFail: true });
     const data = JSON.parse(res.stdout);
     assert.equal(data.report.catalogOk, true);
     assert.ok(data.report.nodeVersion.startsWith('v'));
+    assert.equal(data.ok, data.report.chromeFound && data.report.catalogOk);
+    assert.equal(res.code, data.ok ? 0 : EXIT_CODES.ERROR);
   });
 
   it('generates 2 free 4:3 images with unique sequential IDs and saves metadata', () => {
@@ -562,6 +567,222 @@ describe('gflow CLI end-to-end', () => {
     assert.equal(wildcardSearch.count, 0);
   });
 
+  it('derives NOT_FOUND JSON error codes and exit code 4 for missing catalog and preset items', () => {
+    const cases = [
+      ['show', 'nonexistent', '--json'],
+      ['tag', 'nonexistent', '--json'],
+      ['delete', 'nonexistent', '--json'],
+      ['copy', 'nonexistent', path.join(tmpHome, 'missing-out.png'), '--json'],
+      ['preset', 'show', 'nonexistent', '--json']
+    ];
+
+    for (const args of cases) {
+      const res = runGflow(args, { expectFail: true });
+      assert.equal(res.code, EXIT_CODES.NOT_FOUND, `Expected exit code 4 for: ${args.join(' ')}`);
+      const data = JSON.parse(res.stdout);
+      assert.equal(data.ok, false);
+      assert.equal(data.code, 'NOT_FOUND');
+      assert.equal(typeof data.error, 'string');
+      assert.ok(data.error.length > 0);
+    }
+  });
+
+  it('catches uncaught catalog and copy errors at top level and emits JSON envelope with exit code 1', () => {
+    // 1) SQLite failure on `list --json`: catalog.sqlite is a directory
+    const badHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-bad-db-'));
+    try {
+      fs.mkdirSync(path.join(badHome, 'catalog.sqlite'));
+      const listRes = runGflow(['list', '--json'], { expectFail: true, home: badHome });
+      assert.equal(listRes.code, EXIT_CODES.ERROR);
+      const listData = JSON.parse(listRes.stdout);
+      assert.equal(listData.ok, false);
+      assert.equal(listData.code, 'ERROR');
+      assert.equal(typeof listData.error, 'string');
+    } finally {
+      fs.rmSync(badHome, { recursive: true, force: true });
+    }
+
+    // 2) Filesystem failure on `copy <id> <dest> --json`: parent path is an existing regular file
+    const blockingFile = path.join(tmpHome, 'not-a-directory');
+    fs.writeFileSync(blockingFile, 'blocker', 'utf8');
+    const copyRes = runGflow(
+      ['copy', 'img_0001', path.join(blockingFile, 'out.png'), '--json'],
+      { expectFail: true }
+    );
+    assert.equal(copyRes.code, EXIT_CODES.ERROR);
+    const copyData = JSON.parse(copyRes.stdout);
+    assert.equal(copyData.ok, false);
+    assert.equal(copyData.code, 'ERROR');
+    assert.equal(typeof copyData.error, 'string');
+  });
+
+  it('returns non-zero exit code from doctor in JSON and text modes when catalog is unhealthy', () => {
+    const unhealthyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-doctor-bad-'));
+    try {
+      fs.mkdirSync(path.join(unhealthyHome, 'catalog.sqlite'));
+
+      const jsonRes = runGflow(['doctor', '--json'], { expectFail: true, home: unhealthyHome });
+      assert.equal(jsonRes.code, EXIT_CODES.ERROR);
+      const data = JSON.parse(jsonRes.stdout);
+      assert.equal(data.ok, false);
+      assert.equal(data.report.catalogOk, false);
+
+      const textRes = runGflow(['doctor'], { expectFail: true, home: unhealthyHome });
+      assert.equal(textRes.code, EXIT_CODES.ERROR);
+      assert.match(textRes.stdout, /gflow Doctor/);
+    } finally {
+      fs.rmSync(unhealthyHome, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces combined readiness and AUTH_REQUIRED exit code for auth status --studio all', async () => {
+    // 1) Mock mode: both Flow and Music Studio authenticated -> ok: true, exit code 0
+    const bothOk = runGflow(['auth', 'status', '--studio', 'all', '--mock', '--json']);
+    assert.equal(bothOk.code, 0);
+    const bothOkData = JSON.parse(bothOk.stdout);
+    assert.equal(bothOkData.ok, true);
+    assert.equal(bothOkData.music.authenticated, true);
+
+    // 2) Flow authenticated, Music Studio unauthenticated -> ok: false, exitCode 3
+    const prevExitCode = process.exitCode;
+    const origStdoutWrite = process.stdout.write;
+    const captureStatus = async ({ musicResult, args }) => {
+      let stdout = '';
+      process.exitCode = undefined;
+      process.stdout.write = (chunk) => {
+        stdout += String(chunk);
+        return true;
+      };
+      try {
+        const program = new Command();
+        registerAuthCommands(program, {
+          getSessionStatus: async () => ({
+            authenticated: true,
+            email: 'user@example.com',
+            credits: 500,
+            url: 'https://flow.google.com'
+          }),
+          getMusicSessionStatus: musicResult
+        });
+        await program.parseAsync(['node', 'gflow', ...args]);
+        return { stdout, exitCode: process.exitCode };
+      } finally {
+        process.stdout.write = origStdoutWrite;
+        process.exitCode = prevExitCode;
+      }
+    };
+
+    const jsonFail = await captureStatus({
+      musicResult: async () => ({
+        authenticated: false,
+        email: null,
+        credits: null,
+        url: 'https://www.flowmusic.app',
+        studio: 'music'
+      }),
+      args: ['auth', 'status', '--studio', 'all', '--json']
+    });
+    assert.equal(jsonFail.exitCode, EXIT_CODES.AUTH_REQUIRED);
+    const jsonFailData = JSON.parse(jsonFail.stdout);
+    assert.equal(jsonFailData.ok, false);
+    assert.equal(jsonFailData.authenticated, true);
+    assert.equal(jsonFailData.music.authenticated, false);
+
+    const jsonThrow = await captureStatus({
+      musicResult: async () => {
+        throw new Error('music studio unreachable');
+      },
+      args: ['auth', 'status', '--studio', 'all', '--json']
+    });
+    assert.equal(jsonThrow.exitCode, EXIT_CODES.AUTH_REQUIRED);
+    assert.equal(JSON.parse(jsonThrow.stdout).ok, false);
+
+    const textFail = await captureStatus({
+      musicResult: async () => ({
+        authenticated: false,
+        email: null,
+        credits: null,
+        url: 'https://www.flowmusic.app',
+        studio: 'music'
+      }),
+      args: ['auth', 'status', '--studio', 'all']
+    });
+    assert.equal(textFail.exitCode, EXIT_CODES.AUTH_REQUIRED);
+    assert.match(textFail.stdout, /Music\s*:\s*kapalı/);
+  });
+
+  it('preserves explicit printError codes, checks stderr.isTTY for ANSI colors, and formats wide printTable rows safely', () => {
+    const prevExitCode = process.exitCode;
+    const prevNoColor = process.env.NO_COLOR;
+    const origStdoutWrite = process.stdout.write;
+    const origStderrWrite = process.stderr.write;
+    const origStdoutDesc = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+    const origStderrDesc = Object.getOwnPropertyDescriptor(process.stderr, 'isTTY');
+
+    try {
+      // 1) Explicit code preserved, omitted code derived from exitCode
+      let out = '';
+      process.stdout.write = (chunk) => {
+        out += String(chunk);
+        return true;
+      };
+      printError('catalog write failed', { json: true, code: 'CATALOG_ERROR' });
+      assert.equal(JSON.parse(out).code, 'CATALOG_ERROR');
+      assert.equal(process.exitCode, EXIT_CODES.ERROR);
+
+      out = '';
+      printError('browser crashed', { json: true, exitCode: EXIT_CODES.BROWSER_ERROR });
+      assert.equal(JSON.parse(out).code, 'BROWSER_ERROR');
+      assert.equal(process.exitCode, EXIT_CODES.BROWSER_ERROR);
+
+      // 2) stderr.isTTY controls ANSI styling in printError (not stdout.isTTY)
+      delete process.env.NO_COLOR;
+      let errOut = '';
+      process.stderr.write = (chunk) => {
+        errOut += String(chunk);
+        return true;
+      };
+
+      Object.defineProperty(process.stdout, 'isTTY', { value: false, configurable: true });
+      Object.defineProperty(process.stderr, 'isTTY', { value: true, configurable: true });
+      printError('styled stderr error', { details: { hint: 'try again' } });
+      assert.match(errOut, /\x1B\[/);
+
+      errOut = '';
+      Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+      Object.defineProperty(process.stderr, 'isTTY', { value: false, configurable: true });
+      printError('plain stderr error', { details: { hint: 'try again' } });
+      assert.doesNotMatch(errOut, /\x1B\[/);
+
+      // 3) printTable handles rows wider than headers without throwing RangeError
+      out = '';
+      process.env.NO_COLOR = '1';
+      assert.doesNotThrow(() => {
+        printTable(
+          ['ID', 'Name'],
+          [
+            ['img_0001', 'Alpha', 'extra-cell-1', 'extra-cell-2'],
+            ['img_0002', 'Beta']
+          ]
+        );
+      });
+      assert.match(out, /img_0001/);
+      assert.match(out, /extra-cell-1/);
+      assert.match(out, /extra-cell-2/);
+    } finally {
+      process.stdout.write = origStdoutWrite;
+      process.stderr.write = origStderrWrite;
+      process.exitCode = prevExitCode;
+      if (prevNoColor === undefined) delete process.env.NO_COLOR;
+      else process.env.NO_COLOR = prevNoColor;
+      if (origStdoutDesc) Object.defineProperty(process.stdout, 'isTTY', origStdoutDesc);
+      else delete process.stdout.isTTY;
+      if (origStderrDesc) Object.defineProperty(process.stderr, 'isTTY', origStderrDesc);
+      else delete process.stderr.isTTY;
+    }
+
+  });
+
   it('handles concurrent CLI processes against a shared GFLOW_HOME without SQLITE_BUSY or duplicate IDs', async () => {
     const sharedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-concurrent-'));
     try {
@@ -613,6 +834,150 @@ describe('gflow CLI end-to-end', () => {
     } finally {
       fs.rmSync(sharedHome, { recursive: true, force: true });
     }
+  });
+
+  it('estimates credits accurately for music defaults, model-only inference, and rejects invalid CLI flags', () => {
+    // 1) gflow credits -t music --json
+    const musicDef = JSON.parse(runGflow(['credits', '-t', 'music', '--mock', '--json']).stdout);
+    assert.equal(musicDef.ok, true);
+    assert.equal(musicDef.estimate.model, 'lyria-3.5');
+    assert.equal(musicDef.estimate.type, 'music');
+    assert.equal(musicDef.estimate.quality, 'standard');
+    assert.equal(musicDef.estimate.duration, 60);
+    assert.equal(musicDef.estimate.estimatedTotalCredits, 0);
+    assert.equal(musicDef.estimate.isFree, true);
+    assert.equal(musicDef.estimate.requiresConfirmation, false);
+
+    // 2) gflow credits -m lyria-3-pro --json (model-only music type inference)
+    const musicPro = JSON.parse(runGflow(['credits', '-m', 'lyria-3-pro', '--mock', '--json']).stdout);
+    assert.equal(musicPro.ok, true);
+    assert.equal(musicPro.estimate.model, 'lyria-3-pro');
+    assert.equal(musicPro.estimate.type, 'music');
+    assert.equal(musicPro.estimate.duration, 60);
+    assert.equal(musicPro.estimate.estimatedTotalCredits, 5);
+    assert.equal(musicPro.estimate.isFree, false);
+    assert.equal(musicPro.estimate.requiresConfirmation, true);
+
+    // 3) gflow credits -m nano-banana-pro -q 4k --json (model-only image type inference)
+    const img4k = JSON.parse(
+      runGflow(['credits', '-m', 'nano-banana-pro', '-q', '4k', '--mock', '--json']).stdout
+    );
+    assert.equal(img4k.ok, true);
+    assert.equal(img4k.estimate.model, 'nano-banana-pro');
+    assert.equal(img4k.estimate.type, 'image');
+    assert.equal(img4k.estimate.quality, '4k');
+    assert.equal(img4k.estimate.duration, null);
+    assert.equal(img4k.estimate.estimatedTotalCredits, 5);
+    assert.equal(img4k.estimate.isFree, false);
+    assert.equal(img4k.estimate.requiresConfirmation, true);
+
+    // 4) Invalid CLI inputs return structured JSON errors
+    for (const badArgs of [
+      ['credits', '-t', 'video', '-d', '-10', '--mock', '--json'],
+      ['credits', '-t', 'video', '-d', '0', '--mock', '--json'],
+      ['credits', '-t', 'video', '-d', 'Infinity', '--mock', '--json'],
+      ['credits', '-t', 'music', '-d', '3', '--mock', '--json'],
+      ['credits', '-t', 'video', '-n', '1.5', '--mock', '--json'],
+      ['credits', '-t', 'video', '-n', '0', '--mock', '--json']
+    ]) {
+      const res = runGflow(badArgs, { expectFail: true });
+      assert.equal(res.code, 1);
+      const errJson = JSON.parse(res.stdout);
+      assert.equal(errJson.ok, false);
+      assert.equal(errJson.code, 'ERROR');
+      assert.ok(errJson.error.length > 0);
+    }
+
+    // 5) Unknown model without --type formats cleanly without "undefined"
+    const unknownRes = runGflow(['credits', '-m', 'nonexistent-model', '--mock', '--json'], {
+      expectFail: true
+    });
+    assert.equal(unknownRes.code, 1);
+    const unknownJson = JSON.parse(unknownRes.stdout);
+    assert.equal(unknownJson.ok, false);
+    assert.doesNotMatch(unknownJson.error, /undefined/i);
+  });
+});
+
+describe('estimateCredits & getTypeDefaults unit tests', () => {
+  it('resolves model type for untyped 4K images and computes exact credits', () => {
+    const est = estimateCredits({ modelId: 'nano-banana-pro', quality: '4k', count: 2 });
+    assert.equal(est.model, 'nano-banana-pro');
+    assert.equal(est.type, 'image');
+    assert.equal(est.quality, '4k');
+    assert.equal(est.count, 2);
+    assert.equal(est.duration, null);
+    assert.equal(est.creditsPerItem, 5);
+    assert.equal(est.estimatedTotalCredits, 10);
+    assert.equal(est.isFree, false);
+    assert.equal(est.requiresConfirmation, true);
+  });
+
+  it('uses type-specific default durations when omitted or null', () => {
+    const musicDefault = estimateCredits({ modelId: 'lyria-3.5' });
+    assert.equal(musicDefault.type, 'music');
+    assert.equal(musicDefault.duration, 60);
+    assert.equal(musicDefault.estimatedTotalCredits, 0);
+    assert.equal(musicDefault.requiresConfirmation, false);
+
+    const musicNullDuration = estimateCredits({ modelId: 'lyria-3-pro', duration: null });
+    assert.equal(musicNullDuration.type, 'music');
+    assert.equal(musicNullDuration.duration, 60);
+    assert.equal(musicNullDuration.estimatedTotalCredits, 5);
+    assert.equal(musicNullDuration.requiresConfirmation, true);
+
+    const videoDefault = estimateCredits({ modelId: 'omni-flash-1.2', duration: null });
+    assert.equal(videoDefault.type, 'video');
+    assert.equal(videoDefault.duration, 5);
+    assert.equal(videoDefault.creditsPerItem, 15);
+    assert.equal(videoDefault.estimatedTotalCredits, 15);
+    assert.equal(videoDefault.requiresConfirmation, true);
+  });
+
+  it('throws clean errors for unknown models, invalid durations, and invalid counts', () => {
+    assert.throws(
+      () => estimateCredits({ modelId: 'does-not-exist' }),
+      (err) => err instanceof Error && !/undefined/i.test(err.message)
+    );
+
+    for (const badDuration of [-10, 0, Infinity, -Infinity, NaN, 16]) {
+      assert.throws(
+        () => estimateCredits({ modelId: 'omni-flash-1.2', duration: badDuration }),
+        /Video süresi/
+      );
+    }
+
+    for (const badMusicDuration of [-10, 0, 4, 301, Infinity, NaN]) {
+      assert.throws(
+        () => estimateCredits({ modelId: 'lyria-3.5', duration: badMusicDuration }),
+        /Müzik süresi/
+      );
+    }
+
+    for (const badCount of [1.5, 0, -1, 5, Infinity, NaN, null]) {
+      assert.throws(
+        () => estimateCredits({ modelId: 'nano-banana-pro', quality: '4k', count: badCount }),
+        /Adet/
+      );
+    }
+  });
+
+  it('returns shared defaults per media type via getTypeDefaults', () => {
+    assert.deepEqual(getTypeDefaults('image'), {
+      model: 'nano-banana',
+      quality: 'standard',
+      duration: null
+    });
+    assert.deepEqual(getTypeDefaults('video'), {
+      model: 'veo-3.1-lite',
+      quality: '720p',
+      duration: 5
+    });
+    assert.deepEqual(getTypeDefaults('music'), {
+      model: 'lyria-3.5',
+      quality: 'standard',
+      duration: 60
+    });
   });
 });
 

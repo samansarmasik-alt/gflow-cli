@@ -36,6 +36,28 @@ export const DEFAULT_CONFIG = {
   outputDir: null // defaults to <home>/outputs
 };
 
+export function getTypeDefaults(type, cfg = DEFAULT_CONFIG) {
+  if (type === 'video') {
+    return {
+      model: cfg.defaultVideoModel ?? DEFAULT_CONFIG.defaultVideoModel,
+      quality: cfg.defaultVideoQuality ?? DEFAULT_CONFIG.defaultVideoQuality,
+      duration: cfg.defaultVideoDuration ?? DEFAULT_CONFIG.defaultVideoDuration
+    };
+  }
+  if (type === 'music') {
+    return {
+      model: cfg.defaultMusicModel ?? DEFAULT_CONFIG.defaultMusicModel,
+      quality: cfg.defaultMusicQuality ?? DEFAULT_CONFIG.defaultMusicQuality,
+      duration: cfg.defaultMusicDuration ?? DEFAULT_CONFIG.defaultMusicDuration
+    };
+  }
+  return {
+    model: cfg.defaultImageModel ?? DEFAULT_CONFIG.defaultImageModel,
+    quality: cfg.defaultImageQuality ?? DEFAULT_CONFIG.defaultImageQuality,
+    duration: null
+  };
+}
+
 export function getHomeDir() {
   return process.env.GFLOW_HOME
     ? path.resolve(process.env.GFLOW_HOME)
