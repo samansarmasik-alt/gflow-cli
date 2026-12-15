@@ -1,8 +1,8 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
-import { ensureDirs, loadConfig } from './config.js';
+import { ensureDirs, getPaths, loadConfig, validateCdpPort } from './config.js';
 
 /**
  * Bilgisayardaki gerçek Chrome / Edge yürütülebilir dosyasını bulur.
@@ -50,8 +50,9 @@ export function findBrowserExecutable(preferredPath = null) {
 }
 
 export async function isCdpAlive(port = 9222) {
+  const validPort = validateCdpPort(port);
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
+    const res = await fetch(`http://127.0.0.1:${validPort}/json/version`, {
       signal: AbortSignal.timeout(1500)
     });
     if (!res.ok) return null;
@@ -61,10 +62,15 @@ export async function isCdpAlive(port = 9222) {
   }
 }
 
-export async function launchManagedChrome({ url = null, port = null, headless = null } = {}) {
+export async function launchManagedChrome({
+  url = null,
+  port = null,
+  headless = null,
+  startupTimeoutMs = 15_000
+} = {}) {
   const cfg = loadConfig();
   const paths = ensureDirs();
-  const cdpPort = port || cfg.cdpPort || 9222;
+  const cdpPort = validateCdpPort(port !== null && port !== undefined ? port : cfg.cdpPort);
   const runHeadless = headless !== null ? Boolean(headless) : Boolean(cfg.headless);
 
   const existing = await isCdpAlive(cdpPort);
@@ -114,12 +120,28 @@ export async function launchManagedChrome({ url = null, port = null, headless = 
     stdio: 'ignore',
     windowsHide: runHeadless
   });
-  child.unref();
 
-  const deadline = Date.now() + 15_000;
+  let spawnError = null;
+  child.once('error', (err) => {
+    spawnError = err;
+  });
+
+  const deadline = Date.now() + startupTimeoutMs;
   while (Date.now() < deadline) {
+    if (spawnError) {
+      await terminateProcess(child.pid);
+      throw new Error(`Chrome başlatılamadı: ${spawnError.message}`, { cause: spawnError });
+    }
     const info = await isCdpAlive(cdpPort);
     if (info) {
+      writeCdpSession(paths.cdpSessionFile, {
+        pid: child.pid,
+        port: cdpPort,
+        headless: runHeadless,
+        executablePath: exe,
+        startedAt: new Date().toISOString()
+      });
+      child.unref();
       return {
         alreadyRunning: false,
         port: cdpPort,
@@ -129,9 +151,15 @@ export async function launchManagedChrome({ url = null, port = null, headless = 
         headless: runHeadless
       };
     }
-    await new Promise((r) => setTimeout(r, 350));
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise((r) => setTimeout(r, Math.min(350, remaining)));
   }
 
+  await terminateProcess(child.pid);
+  if (spawnError) {
+    throw new Error(`Chrome başlatılamadı: ${spawnError.message}`, { cause: spawnError });
+  }
   throw new Error(
     `Chrome başlatıldı ancak CDP portu (${cdpPort}) 15 saniye içinde yanıt vermedi.`
   );
@@ -144,7 +172,7 @@ export async function connectToStudioPage({
   headless = null
 } = {}) {
   const cfg = loadConfig();
-  const cdpPort = cfg.cdpPort || 9222;
+  const cdpPort = validateCdpPort(cfg.cdpPort);
   const defaultUrl = studio === 'music' ? cfg.musicUrl : cfg.flowUrl;
   const studioUrl = targetUrl || defaultUrl;
   const matchRe =
@@ -156,6 +184,7 @@ export async function connectToStudioPage({
   let alive = await isCdpAlive(cdpPort);
   const aliveIsHeadless = Boolean(alive && isCdpProcessHeadless(cdpPort, alive));
   let shouldCloseBrowserOnDisconnect = false;
+  let launchedBrowser = false;
 
   if (!alive) {
     if (!autoLaunch) {
@@ -164,28 +193,43 @@ export async function connectToStudioPage({
       );
     }
     const launched = await launchManagedChrome({ url: studioUrl, port: cdpPort, headless });
+    launchedBrowser = !launched.alreadyRunning;
     if (launched.headless && !cfg.keepBrowserAlive) {
       shouldCloseBrowserOnDisconnect = true;
     }
   } else if (wantVisible && aliveIsHeadless) {
     // Mevcut Chrome headless çalışıyorsa kapatıp görünür pencerede yeniden başlat
-    await launchManagedChrome({ url: studioUrl, port: cdpPort, headless: false });
+    const launched = await launchManagedChrome({ url: studioUrl, port: cdpPort, headless: false });
+    launchedBrowser = !launched.alreadyRunning;
   } else if (aliveIsHeadless && !wantVisible && !cfg.keepBrowserAlive) {
     shouldCloseBrowserOnDisconnect = true;
   }
 
-  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`);
-  const context = browser.contexts()[0] || (await browser.newContext());
+  let browser = null;
+  let context;
+  let page;
+  try {
+    browser = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`);
+    context = browser.contexts()[0] || (await browser.newContext());
 
-  let page = context.pages().find((p) => matchRe.test(p.url()));
+    page = context.pages().find((p) => matchRe.test(p.url()));
 
-  if (!page) {
-    // Eğer başka bir stüdyo sekmesi zaten açıksa onu ezme; yeni sekme aç
-    const hasOtherStudioTab = context
-      .pages()
-      .some((p) => /flow\.google|flowmusic\.(app|google)|labs\.google/i.test(p.url()));
-    page = hasOtherStudioTab ? await context.newPage() : context.pages()[0] || (await context.newPage());
-    await page.goto(studioUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    if (!page) {
+      // Eğer başka bir stüdyo sekmesi zaten açıksa onu ezme; yeni sekme aç
+      const hasOtherStudioTab = context
+        .pages()
+        .some((p) => /flow\.google|flowmusic\.(app|google)|labs\.google/i.test(p.url()));
+      page = hasOtherStudioTab ? await context.newPage() : context.pages()[0] || (await context.newPage());
+      await page.goto(studioUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    }
+  } catch (err) {
+    if (browser) {
+      await browser.close().catch(() => {});
+    }
+    if (launchedBrowser || shouldCloseBrowserOnDisconnect) {
+      await closeExistingCdpBrowser(cdpPort).catch(() => {});
+    }
+    throw err;
   }
 
   if (wantVisible) {
@@ -230,56 +274,115 @@ async function bringPageToFront(context, page) {
   }
 }
 
-function isCdpProcessHeadless(port, versionInfo) {
-  if (/HeadlessChrome/i.test(versionInfo?.['User-Agent'] || '')) return true;
-  if (process.platform === 'win32') {
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+async function terminateProcess(pid, graceMs = 1500) {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (!isProcessAlive(pid)) return;
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch (err) {
+    if (err?.code === 'ESRCH') return;
+  }
+  const deadline = Date.now() + graceMs;
+  while (Date.now() < deadline) {
+    if (!isProcessAlive(pid)) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  if (isProcessAlive(pid)) {
     try {
-      const out = execFileSync(
-        'powershell.exe',
-        [
-          '-NoProfile',
-          '-Command',
-          `Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*remote-debugging-port=${port}*' -and $_.CommandLine -like '*--headless*' } | Select-Object -First 1 -ExpandProperty ProcessId`
-        ],
-        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }
-      ).trim();
-      return Boolean(out);
+      process.kill(pid, 'SIGKILL');
     } catch {
-      return false;
+      // ignore
+    }
+    const killDeadline = Date.now() + 1000;
+    while (Date.now() < killDeadline) {
+      if (!isProcessAlive(pid)) return;
+      await new Promise((r) => setTimeout(r, 50));
     }
   }
-  return false;
+}
+
+function readCdpSession(sessionFile) {
+  if (!fs.existsSync(sessionFile)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
+    if (!raw || typeof raw !== 'object') return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+function writeCdpSession(sessionFile, session) {
+  const tmp = `${sessionFile}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(session, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, sessionFile);
+}
+
+function removeCdpSession(sessionFile) {
+  try {
+    fs.rmSync(sessionFile, { force: true });
+  } catch {
+    // ignore
+  }
+}
+
+function isCdpProcessHeadless(port, versionInfo) {
+  const { cdpSessionFile } = getPaths();
+  const session = readCdpSession(cdpSessionFile);
+  if (
+    session &&
+    session.port === port &&
+    typeof session.headless === 'boolean' &&
+    isProcessAlive(session.pid)
+  ) {
+    return session.headless;
+  }
+  return /HeadlessChrome/i.test(versionInfo?.['User-Agent'] || '');
 }
 
 async function closeExistingCdpBrowser(port) {
+  const validPort = validateCdpPort(port);
+  const { cdpSessionFile } = getPaths();
+
   try {
-    const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+    const browser = await chromium.connectOverCDP(`http://127.0.0.1:${validPort}`);
     const cdp = await browser.newBrowserCDPSession();
     await cdp.send('Browser.close').catch(() => {});
     await browser.close().catch(() => {});
   } catch {
     // ignore
   }
+
+  let closedGracefully = false;
   const deadline = Date.now() + 4000;
   while (Date.now() < deadline) {
-    if (!(await isCdpAlive(port))) return;
+    if (!(await isCdpAlive(validPort))) {
+      closedGracefully = true;
+      break;
+    }
     await new Promise((r) => setTimeout(r, 250));
   }
-  // Windows'ta headless Chrome CDP üzerinden kapanmadıysa sadece ilgili portun sürecini kapat
-  if (process.platform === 'win32') {
-    try {
-      execFileSync(
-        'powershell.exe',
-        [
-          '-NoProfile',
-          '-Command',
-          `Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*remote-debugging-port=${port}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`
-        ],
-        { stdio: 'ignore', timeout: 5000 }
-      );
-      await new Promise((r) => setTimeout(r, 600));
-    } catch {
-      // ignore
+
+  const session = readCdpSession(cdpSessionFile);
+  if (closedGracefully) {
+    if (session && session.port === validPort) {
+      removeCdpSession(cdpSessionFile);
     }
+    return;
+  }
+
+  if (session && session.port === validPort && Number.isInteger(session.pid)) {
+    await terminateProcess(session.pid, 1500);
+    removeCdpSession(cdpSessionFile);
   }
 }
