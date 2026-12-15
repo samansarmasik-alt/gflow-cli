@@ -339,20 +339,42 @@ export function normalizeQuality(quality, type) {
   return cleaned;
 }
 
-export function estimateCredits({ type, modelId, quality, count = 1, duration = 5 }) {
-  const model = resolveModel(modelId, type);
+export function estimateCredits({ type, modelId, quality, count = 1, duration }) {
+  const model = resolveModel(modelId, type || null);
   if (!model) {
-    throw new Error(`Bilinmeyen ${type} modeli: "${modelId}". Listelemek için: gflow models`);
+    const modelDesc = type ? `${type} modeli` : 'model';
+    throw new Error(`Bilinmeyen ${modelDesc}: "${modelId}". Listelemek için: gflow models`);
   }
 
-  const safeCount = Math.max(1, Math.min(model.maxCount || 4, Number(count) || 1));
-  const safeQuality = normalizeQuality(quality, type);
-  const safeDuration = Number(duration) || 5;
+  const resolvedType = model.type;
+  const maxCount = model.maxCount || 4;
+  const safeCount =
+    count === null || count === '' || typeof count === 'boolean' ? NaN : Number(count);
+  if (!Number.isFinite(safeCount) || !Number.isInteger(safeCount) || safeCount < 1 || safeCount > maxCount) {
+    throw new Error(`Adet (--count) 1 ile ${maxCount} arasında tam sayı olmalıdır.`);
+  }
+
+  const safeQuality = normalizeQuality(quality, resolvedType);
+
+  let safeDuration = null;
+  if (resolvedType === 'video' || resolvedType === 'music') {
+    const defaultDuration = resolvedType === 'music' ? 60 : 5;
+    const rawDuration = duration === undefined || duration === null ? defaultDuration : duration;
+    const parsedDuration =
+      rawDuration === '' || typeof rawDuration === 'boolean' ? NaN : Number(rawDuration);
+    if (resolvedType === 'video' && (!Number.isFinite(parsedDuration) || parsedDuration < 1 || parsedDuration > 15)) {
+      throw new Error('Video süresi (--duration) 1 ile 15 saniye arasında olmalıdır.');
+    }
+    if (resolvedType === 'music' && (!Number.isFinite(parsedDuration) || parsedDuration < 5 || parsedDuration > 300)) {
+      throw new Error('Müzik süresi (--duration) 5 ile 300 saniye arasında olmalıdır.');
+    }
+    safeDuration = parsedDuration;
+  }
 
   let perItem = 0;
   let formula = '';
 
-  if (type === 'image' || type === 'music') {
+  if (resolvedType === 'image' || resolvedType === 'music') {
     const qCost = model.qualityMultiplier?.[safeQuality] ?? model.baseCredits;
     perItem = qCost;
     formula = perItem === 0
@@ -373,14 +395,14 @@ export function estimateCredits({ type, modelId, quality, count = 1, duration = 
   return {
     model: model.id,
     displayName: model.displayName,
-    type,
+    type: resolvedType,
     quality: safeQuality,
     count: safeCount,
-    duration: type === 'video' || type === 'music' ? safeDuration : null,
+    duration: safeDuration,
     creditsPerItem: perItem,
     estimatedTotalCredits: total,
     isFree: total === 0,
-    requiresConfirmation: type === 'video' || total > 0,
+    requiresConfirmation: resolvedType === 'video' || total > 0,
     formula
   };
 }
