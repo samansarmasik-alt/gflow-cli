@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -73,14 +74,38 @@ export function ensureDirs() {
   return p;
 }
 
+function isPlainObject(val) {
+  return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+export function writeJsonAtomic(filePath, data) {
+  const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
+}
+
 function readRawConfig(home) {
   const file = path.join(home, 'config.json');
   if (!fs.existsSync(file)) return {};
+  let parsed;
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return {};
+    parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (err) {
+    throw new Error(`Ayar dosyası okunamadı (${file}): ${err.message}`);
   }
+  if (!isPlainObject(parsed)) {
+    throw new Error(`Ayar dosyası geçersiz (${file}): kök değer bir JSON nesnesi olmalıdır.`);
+  }
+  return parsed;
 }
 
 export function loadConfig() {
@@ -93,14 +118,48 @@ export function saveConfig(patch) {
   const p = ensureDirs();
   const current = loadConfig();
   const next = { ...current, ...patch };
-  const tmp = `${p.configFile}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmp, p.configFile);
+  writeJsonAtomic(p.configFile, next);
   return next;
 }
 
+function parseStringArrayConfig(key, rawValue) {
+  if (Array.isArray(rawValue)) {
+    const items = rawValue.map((v) => (typeof v === 'string' ? v.trim() : null));
+    if (items.some((v) => !v)) {
+      throw new Error(`"${key}" yalnızca boş olmayan metin öğelerinden oluşan bir dizi olmalıdır.`);
+    }
+    return items;
+  }
+  if (typeof rawValue !== 'string') {
+    throw new Error(`"${key}" bir dizi veya virgülle ayrılmış URL listesi olmalıdır.`);
+  }
+  const trimmed = rawValue.trim();
+  if (!trimmed) return [];
+  let parsedJson;
+  let isJson = false;
+  try {
+    parsedJson = JSON.parse(trimmed);
+    isJson = true;
+  } catch {
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      throw new Error(`"${key}" için geçersiz JSON dizisi: "${rawValue}"`);
+    }
+  }
+  if (isJson) {
+    if (!Array.isArray(parsedJson)) {
+      throw new Error(`"${key}" bir JSON dizisi olmalıdır.`);
+    }
+    const items = parsedJson.map((v) => (typeof v === 'string' ? v.trim() : null));
+    if (items.some((v) => !v)) {
+      throw new Error(`"${key}" yalnızca boş olmayan metin öğelerinden oluşan bir JSON dizisi olmalıdır.`);
+    }
+    return items;
+  }
+  return trimmed.split(',').map((s) => s.trim()).filter(Boolean);
+}
+
 export function setConfigKey(key, rawValue) {
-  if (!(key in DEFAULT_CONFIG)) {
+  if (!Object.hasOwn(DEFAULT_CONFIG, key)) {
     throw new Error(
       `Bilinmeyen ayar anahtarı: "${key}". Geçerli anahtarlar: ${Object.keys(DEFAULT_CONFIG).join(', ')}`
     );
@@ -108,12 +167,51 @@ export function setConfigKey(key, rawValue) {
   let value = rawValue;
   const def = DEFAULT_CONFIG[key];
   if (typeof def === 'number') {
-    value = Number(rawValue);
-    if (!Number.isFinite(value)) throw new Error(`"${key}" sayı olmalıdır.`);
+    if (typeof rawValue === 'string') {
+      const trimmed = rawValue.trim();
+      if (!trimmed) throw new Error(`"${key}" pozitif bir sayı olmalıdır.`);
+      value = Number(trimmed);
+    } else if (typeof rawValue === 'number') {
+      value = rawValue;
+    } else {
+      throw new Error(`"${key}" pozitif bir sayı olmalıdır.`);
+    }
+    if (!Number.isFinite(value) || value <= 0) {
+      throw new Error(`"${key}" sıfırdan büyük geçerli bir sayı olmalıdır.`);
+    }
+    if (key === 'cdpPort' && (!Number.isInteger(value) || value < 1 || value > 65535)) {
+      throw new Error(`"cdpPort" 1 ile 65535 arasında bir tam sayı olmalıdır.`);
+    }
   } else if (typeof def === 'boolean') {
-    value = rawValue === true || rawValue === 'true' || rawValue === '1';
-  } else if (rawValue === 'null' || rawValue === '') {
-    value = null;
+    if (typeof rawValue === 'boolean') {
+      value = rawValue;
+    } else if (typeof rawValue === 'string') {
+      const normalized = rawValue.trim().toLowerCase();
+      if (normalized === 'true' || normalized === '1') {
+        value = true;
+      } else if (normalized === 'false' || normalized === '0') {
+        value = false;
+      } else {
+        throw new Error(`"${key}" boolean olmalıdır (true, false, 1, 0).`);
+      }
+    } else {
+      throw new Error(`"${key}" boolean olmalıdır (true, false, 1, 0).`);
+    }
+  } else if (Array.isArray(def)) {
+    value = parseStringArrayConfig(key, rawValue);
+  } else if (def === null) {
+    if (rawValue === null || rawValue === 'null' || rawValue === '') {
+      value = null;
+    } else if (typeof rawValue === 'string') {
+      value = rawValue;
+    } else {
+      throw new Error(`"${key}" metin veya null olmalıdır.`);
+    }
+  } else if (typeof def === 'string') {
+    if (typeof rawValue !== 'string' || rawValue.trim() === '') {
+      throw new Error(`"${key}" boş olmayan bir metin olmalıdır.`);
+    }
+    value = rawValue;
   }
   return saveConfig({ [key]: value });
 }
