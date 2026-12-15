@@ -72,10 +72,9 @@ export async function executeGeneration(type, rawOpts, { silent = false } = {}) 
   const rawModel = opts.model || typeDefaults.model;
   const model = resolveModel(rawModel, type);
   if (!model) {
-    return printError(
-      `Geçersiz ${type} modeli: "${rawModel}". Mevcut modeller için \`gflow models\` çalıştırın.`,
-      { json: opts.json }
-    );
+    const msg = `Geçersiz ${type} modeli: "${rawModel}". Mevcut modeller için \`gflow models\` çalıştırın.`;
+    if (!silent) printError(msg, { json: opts.json });
+    return { ok: false, code: 'ERROR', error: msg };
   }
 
   let aspectRatio;
@@ -87,14 +86,16 @@ export async function executeGeneration(type, rawOpts, { silent = false } = {}) 
     );
     quality = normalizeQuality(opts.quality || typeDefaults.quality, type);
   } catch (err) {
-    return printError(err.message, { json: opts.json });
+    const msg = err.message;
+    if (!silent) printError(msg, { json: opts.json });
+    return { ok: false, code: 'ERROR', error: msg };
   }
 
   const count = Number(opts.count ?? (type === 'video' ? 1 : cfg.defaultImageCount));
   if (!Number.isInteger(count) || count < 1 || count > (model.maxCount || 4)) {
-    return printError(`Adet (--count) 1 ile ${model.maxCount || 4} arasında tam sayı olmalıdır.`, {
-      json: opts.json
-    });
+    const msg = `Adet (--count) 1 ile ${model.maxCount || 4} arasında tam sayı olmalıdır.`;
+    if (!silent) printError(msg, { json: opts.json });
+    return { ok: false, code: 'ERROR', error: msg };
   }
 
   const duration =
@@ -102,14 +103,14 @@ export async function executeGeneration(type, rawOpts, { silent = false } = {}) 
       ? Number(opts.duration ?? typeDefaults.duration)
       : null;
   if (type === 'video' && (!Number.isFinite(duration) || duration < 1 || duration > 15)) {
-    return printError('Video süresi (--duration) 1 ile 15 saniye arasında olmalıdır.', {
-      json: opts.json
-    });
+    const msg = 'Video süresi (--duration) 1 ile 15 saniye arasında olmalıdır.';
+    if (!silent) printError(msg, { json: opts.json });
+    return { ok: false, code: 'ERROR', error: msg };
   }
   if (type === 'music' && (!Number.isFinite(duration) || duration < 5 || duration > 300)) {
-    return printError('Müzik süresi (--duration) 5 ile 300 saniye arasında olmalıdır.', {
-      json: opts.json
-    });
+    const msg = 'Müzik süresi (--duration) 5 ile 300 saniye arasında olmalıdır.';
+    if (!silent) printError(msg, { json: opts.json });
+    return { ok: false, code: 'ERROR', error: msg };
   }
 
   // Referans / frame çözümleme (dosya yolu veya img_XXXX ID'si)
@@ -125,7 +126,9 @@ export async function executeGeneration(type, rawOpts, { silent = false } = {}) 
     if (opts.firstFrame) firstFrameResolved = resolveFileOrAssetId(opts.firstFrame);
     if (opts.lastFrame) lastFrameResolved = resolveFileOrAssetId(opts.lastFrame);
   } catch (err) {
-    return printError(err.message, { json: opts.json, exitCode: EXIT_CODES.NOT_FOUND });
+    const msg = err.message;
+    if (!silent) printError(msg, { json: opts.json, exitCode: EXIT_CODES.NOT_FOUND });
+    return { ok: false, code: 'NOT_FOUND', error: msg };
   }
 
   const estimate = estimateCredits({
@@ -158,7 +161,9 @@ export async function executeGeneration(type, rawOpts, { silent = false } = {}) 
       const ttlMs = parseDurationMs(opts.ttl);
       expiresAt = new Date(Date.now() + ttlMs).toISOString();
     } catch (err) {
-      return printError(err.message, { json: opts.json });
+      const msg = err.message;
+      if (!silent) printError(msg, { json: opts.json });
+      return { ok: false, code: 'ERROR', error: msg };
     }
   } else if (cfg.autoPruneEnabled && cfg.autoPruneAfterHours > 0) {
     expiresAt = new Date(Date.now() + cfg.autoPruneAfterHours * 3_600_000).toISOString();

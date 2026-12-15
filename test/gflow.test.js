@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,6 +11,9 @@ import { Command } from 'commander';
 import { registerAuthCommands } from '../src/commands/auth.js';
 import { EXIT_CODES, printError, printTable } from '../src/output.js';
 import { promisify } from 'node:util';
+import { chromium } from 'playwright-core';
+import { connectToStudioPage, isCdpAlive, launchManagedChrome } from '../src/browser.js';
+import { getPaths, getTypeDefaults, loadConfig, saveConfig, setConfigKey, validateCdpPort, writeJsonAtomic } from '../src/config.js';
 import {
   closeDb,
   createJob,
@@ -23,9 +27,24 @@ import {
   recordAsset,
   searchAssets
 } from '../src/catalog.js';
-import { getTypeDefaults, loadConfig, setConfigKey, writeJsonAtomic } from '../src/config.js';
-import { createHumanizer } from '../src/humanizer.js';
+import {
+  applySettingsOnPage,
+  fillPromptBox,
+  runGeneration,
+  setAgentMode
+} from '../src/flow-driver.js';
+import {
+  clearInputField,
+  createHumanizer,
+  getSelectAllShortcut
+} from '../src/humanizer.js';
 import { estimateCredits, loadCachedModels, saveCachedModels } from '../src/models.js';
+import {
+  fillLyricsBox,
+  runMusicGeneration,
+  selectMusicModel,
+  toggleInstrumental
+} from '../src/music-driver.js';
 import { deletePreset, getPreset, savePreset } from '../src/presets.js';
 
 const execFileAsync = promisify(execFile);
@@ -1071,6 +1090,200 @@ describe('gflow CLI end-to-end', () => {
     }
   });
 
+  it('emits a single valid JSON error object for all batch dry-run validation failures and preserves direct command errors', () => {
+    const cases = [
+      {
+        name: 'invalid model',
+        job: { key: 'bad-model', prompt: 'Test prompt', model: 'nonexistent-model' },
+        match: /nonexistent-model/
+      },
+      {
+        name: 'invalid aspect',
+        job: { key: 'bad-aspect', prompt: 'Test prompt', aspect: '99:99' },
+        match: /99:99/
+      },
+      {
+        name: 'invalid quality',
+        job: { key: 'bad-quality', prompt: 'Test prompt', quality: '8k-ultra' },
+        match: /8k-ultra/
+      },
+      {
+        name: 'invalid count',
+        job: { key: 'bad-count', prompt: 'Test prompt', count: 99 },
+        match: /--count/
+      },
+      {
+        name: 'invalid video duration',
+        job: { key: 'bad-vid-dur', type: 'video', prompt: 'Test video', duration: 999 },
+        match: /--duration/
+      },
+      {
+        name: 'invalid music duration',
+        job: { key: 'bad-mus-dur', type: 'music', prompt: 'Test music', duration: 2 },
+        match: /--duration/
+      },
+      {
+        name: 'missing ref',
+        job: { key: 'bad-ref', prompt: 'Test ref', ref: path.join(tmpHome, 'does-not-exist.png') },
+        match: /does-not-exist\.png/
+      },
+      {
+        name: 'invalid ttl',
+        job: { key: 'bad-ttl', prompt: 'Test ttl', ttl: 'not-a-duration' },
+        match: /not-a-duration/
+      }
+    ];
+
+    for (const tc of cases) {
+      const manifestPath = path.join(tmpHome, `invalid-${tc.job.key}.json`);
+      fs.writeFileSync(manifestPath, JSON.stringify({ jobs: [tc.job] }), 'utf8');
+      const res = runGflow(['batch', manifestPath, '--dry-run', '--mock', '--json'], { expectFail: true });
+      assert.notEqual(res.code, 0, `${tc.name} should exit non-zero`);
+      const parsed = JSON.parse(res.stdout);
+      assert.equal(parsed.ok, false, `${tc.name} should return ok: false`);
+      assert.match(parsed.error, new RegExp(tc.job.key), `${tc.name} should mention failing key`);
+      assert.match(parsed.error, tc.match, `${tc.name} should include specific validation reason`);
+    }
+
+    // Direct non-silent command validation behavior remains unchanged
+    const directRes = runGflow(
+      ['image', '-p', 'Direct bad model', '-m', 'nonexistent-model', '--mock', '--json'],
+      { expectFail: true }
+    );
+    assert.notEqual(directRes.code, 0);
+    const directJson = JSON.parse(directRes.stdout);
+    assert.equal(directJson.ok, false);
+    assert.match(directJson.error, /nonexistent-model/);
+  });
+
+  it('fails closed on corrupt or non-object .lock.json during --resume and writes lock files atomically', () => {
+    const manifestPath = path.join(tmpHome, 'lock-hardening.json');
+    const lockPath = `${manifestPath}.lock.json`;
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        jobs: [{ key: 'lock-job-1', prompt: 'Atomic lock test image' }]
+      }),
+      'utf8'
+    );
+
+    const beforeStats = JSON.parse(runGflow(['stats', '--json']).stdout).stats;
+
+    for (const badContent of ['{"lock-job-1": {"ok": tru', '[]', 'null', '"corrupt"']) {
+      fs.writeFileSync(lockPath, badContent, 'utf8');
+      const res = runGflow(['batch', manifestPath, '--resume', '--mock', '--json'], { expectFail: true });
+      assert.notEqual(res.code, 0);
+      const parsed = JSON.parse(res.stdout);
+      assert.equal(parsed.ok, false);
+      assert.ok(parsed.error.includes(lockPath), 'error should report lock file path');
+
+      const afterFailStats = JSON.parse(runGflow(['stats', '--json']).stdout).stats;
+      assert.equal(afterFailStats.totalImages, beforeStats.totalImages, 'zero jobs should execute on corrupt lock');
+    }
+
+    fs.unlinkSync(lockPath);
+    const runRes = JSON.parse(runGflow(['batch', manifestPath, '--mock', '--json']).stdout);
+    assert.equal(runRes.ok, true);
+    assert.equal(runRes.completed, 1);
+    assert.ok(fs.existsSync(lockPath));
+    assert.equal(fs.existsSync(`${lockPath}.tmp`), false, 'no leftover .tmp file after atomic write');
+    const lockData = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    assert.equal(lockData['lock-job-1'].ok, true);
+  });
+
+  it('rejects unknown manifest entry.type and duplicate keys during batch pre-validation', () => {
+    const beforeStats = JSON.parse(runGflow(['stats', '--json']).stdout).stats;
+
+    const badTypeManifest = path.join(tmpHome, 'bad-type.json');
+    fs.writeFileSync(
+      badTypeManifest,
+      JSON.stringify({
+        jobs: [{ key: 'bad-type-row', type: 'audio', prompt: 'Should be rejected' }]
+      }),
+      'utf8'
+    );
+    const badTypeRes = runGflow(['batch', badTypeManifest, '--mock', '--json'], { expectFail: true });
+    assert.notEqual(badTypeRes.code, 0);
+    const badTypeJson = JSON.parse(badTypeRes.stdout);
+    assert.equal(badTypeJson.ok, false);
+    assert.match(badTypeJson.error, /bad-type-row/);
+    assert.match(badTypeJson.error, /audio/);
+
+    const dupKeyManifest = path.join(tmpHome, 'dup-key.json');
+    fs.writeFileSync(
+      dupKeyManifest,
+      JSON.stringify({
+        jobs: [
+          { key: 'dup-row', prompt: 'First row' },
+          { id: 'dup-row', prompt: 'Second row with colliding key' }
+        ]
+      }),
+      'utf8'
+    );
+    const dupKeyRes = runGflow(['batch', dupKeyManifest, '--mock', '--json'], { expectFail: true });
+    assert.notEqual(dupKeyRes.code, 0);
+    const dupKeyJson = JSON.parse(dupKeyRes.stdout);
+    assert.equal(dupKeyJson.ok, false);
+    assert.match(dupKeyJson.error, /dup-row/);
+
+    const afterStats = JSON.parse(runGflow(['stats', '--json']).stdout).stats;
+    assert.equal(afterStats.totalImages, beforeStats.totalImages, 'no jobs executed on invalid manifest');
+  });
+
+  it('forwards audio, seed, humanize, humanSeed/human_seed, and visible in batch dry-run and execution', () => {
+    const manifestPath = path.join(tmpHome, 'advanced-options.json');
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        jobs: [
+          {
+            key: 'adv-img',
+            type: 'image',
+            prompt: 'Advanced image options test',
+            seed: 'seed-1234',
+            humanize: false,
+            humanSeed: 777111,
+            visible: true
+          },
+          {
+            key: 'adv-vid',
+            type: 'video',
+            prompt: 'Advanced video options test',
+            model: 'veo-3.1-lite',
+            audio: false,
+            human_seed: 888222,
+            visible: true
+          }
+        ]
+      }),
+      'utf8'
+    );
+
+    const dry = JSON.parse(runGflow(['batch', manifestPath, '--dry-run', '--mock', '--json']).stdout);
+    assert.equal(dry.ok, true);
+    const imgPlan = dry.plans.find((p) => p.key === 'adv-img').plan;
+    const vidPlan = dry.plans.find((p) => p.key === 'adv-vid').plan;
+    assert.equal(imgPlan.headless, false);
+    assert.equal(imgPlan.humanize, false);
+    assert.equal(imgPlan.humanSeed, 777111);
+    assert.equal(vidPlan.audio, false);
+    assert.equal(vidPlan.headless, false);
+    assert.equal(vidPlan.humanSeed, 888222);
+
+    const execRes = JSON.parse(
+      runGflow(['batch', manifestPath, '--confirm-credits', '--mock', '--json']).stdout
+    );
+    assert.equal(execRes.ok, true);
+    assert.equal(execRes.completed, 2);
+
+    const imgAssetId = execRes.results.find((r) => r.key === 'adv-img').assetIds[0];
+    const vidAssetId = execRes.results.find((r) => r.key === 'adv-vid').assetIds[0];
+    const imgShow = JSON.parse(runGflow(['show', imgAssetId, '--json']).stdout);
+    const vidShow = JSON.parse(runGflow(['show', vidAssetId, '--json']).stdout);
+    assert.equal(imgShow.asset.seed, 'seed-1234');
+    assert.equal(vidShow.asset.audio, false);
+  });
+
   it('handles concurrent CLI processes against a shared GFLOW_HOME without SQLITE_BUSY or duplicate IDs', async () => {
     const sharedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-concurrent-'));
     try {
@@ -1504,6 +1717,1018 @@ describe('catalog hardening unit tests', () => {
     assert.deepEqual(searchAssets('Save', { limit: -1 }), []);
     assert.ok(searchAssets('Save', { limit: undefined }).length > 0);
     assert.ok(searchAssets('Save', { limit: Number.NaN }).length > 0);
+  });
+});
+
+// --- Mock Playwright helpers for unit testing ---
+
+function createMockLocator(spec = {}) {
+  const state = {
+    visible: spec.visible ?? true,
+    value: spec.value ?? '',
+    text: spec.text ?? '',
+    attrs: { ...(spec.attrs || {}) },
+    clicks: 0,
+    fills: [],
+    ...spec.state
+  };
+
+  const loc = {
+    _state: state,
+    first() {
+      return loc;
+    },
+    last() {
+      return loc;
+    },
+    filter({ hasText } = {}) {
+      if (typeof spec.filter === 'function') {
+        return spec.filter(hasText);
+      }
+      if (!hasText) return loc;
+      const matches = hasText instanceof RegExp ? hasText.test(state.text) : state.text.includes(String(hasText));
+      return matches ? loc : createMockLocator({ visible: false });
+    },
+    async isVisible() {
+      return Boolean(typeof spec.isVisible === 'function' ? spec.isVisible(state) : state.visible);
+    },
+    async click() {
+      state.clicks++;
+      if (spec.clickError) throw spec.clickError;
+      if (typeof spec.onClick === 'function') await spec.onClick(state);
+    },
+    async getAttribute(name) {
+      if (typeof spec.getAttribute === 'function') return spec.getAttribute(name, state);
+      return name in state.attrs ? state.attrs[name] : null;
+    },
+    async innerText() {
+      if (typeof spec.innerText === 'function') return spec.innerText(state);
+      return state.text;
+    },
+    async textContent() {
+      return state.text;
+    },
+    async inputValue() {
+      if (spec.isContentEditable) throw new Error('Element is not an <input>, <textarea> or <select>');
+      return state.value;
+    },
+    async fill(nextVal) {
+      state.fills.push(nextVal);
+      if (spec.isContentEditable) {
+        state.text = nextVal;
+      } else {
+        state.value = nextVal;
+      }
+    },
+    async scrollIntoViewIfNeeded() {},
+    async boundingBox() {
+      return null;
+    },
+    async waitFor() {},
+    async count() {
+      return state.visible ? 1 : 0;
+    }
+  };
+  return loc;
+}
+
+function createMockKeyboard(fieldState, { clearOnShortcut = null } = {}) {
+  const pressed = [];
+  const inserted = [];
+  let selectedAll = false;
+
+  return {
+    pressed,
+    inserted,
+    async press(key) {
+      pressed.push(key);
+      if (clearOnShortcut && key === clearOnShortcut) {
+        selectedAll = true;
+      } else if (key === 'Backspace' && selectedAll) {
+        if (fieldState.isContentEditable) fieldState.text = '';
+        else fieldState.value = '';
+        selectedAll = false;
+      } else {
+        selectedAll = false;
+      }
+    },
+    async insertText(txt) {
+      inserted.push(txt);
+      if (fieldState.isContentEditable) fieldState.text += txt;
+      else fieldState.value += txt;
+    }
+  };
+}
+
+function createFlowSettingsMockPage(overrides = {}) {
+  const clicked = [];
+  const state = {
+    triggerVisible: overrides.triggerVisible ?? true,
+    triggerClickError: overrides.triggerClickError ?? null,
+    agentFound: overrides.agentFound ?? true,
+    agentPressed: overrides.agentPressed ?? false,
+    agentSticky: overrides.agentSticky ?? false,
+    agentClickError: overrides.agentClickError ?? null,
+    generateClicked: false,
+    modelLabel: overrides.modelLabel ?? 'Nano Banana',
+    dropdownVisible: overrides.dropdownVisible ?? true,
+    dropdownClickError: overrides.dropdownClickError ?? null,
+    modelOptions: overrides.modelOptions ?? ['Nano Banana', 'Veo 3.1 Lite', 'Veo 3.1 Fast'],
+    modelOptionClickError: overrides.modelOptionClickError ?? null,
+    modelSticky: overrides.modelSticky ?? false,
+    audioVisible: overrides.audioVisible ?? true,
+    audioChecked: overrides.audioChecked ?? true,
+    audioSticky: overrides.audioSticky ?? false,
+    audioClickError: overrides.audioClickError ?? null,
+    radios: overrides.radios ?? [
+      { text: 'Image', checked: true },
+      { text: 'Video', checked: false },
+      { text: '16:9', checked: true },
+      { text: '9:16', checked: false },
+      { text: '1:1', checked: false },
+      { text: 'Standard', checked: true },
+      { text: '720p', checked: false },
+      { text: '1080p', checked: false },
+      { text: 'x1', checked: true },
+      { text: 'x2', checked: false },
+      { text: '5s', checked: true },
+      { text: '8s', checked: false }
+    ]
+  };
+
+  const radioLocators = state.radios.map((r) =>
+    createMockLocator({
+      visible: r.visible ?? true,
+      text: r.text,
+      attrs: { 'aria-checked': String(Boolean(r.checked)) },
+      clickError: r.clickError ?? null,
+      onClick: (s) => {
+        clicked.push(`radio:${r.text}`);
+        if (!r.sticky) {
+          s.attrs['aria-checked'] = 'true';
+        }
+      }
+    })
+  );
+
+  const triggerLoc = createMockLocator({
+    visible: state.triggerVisible,
+    clickError: state.triggerClickError,
+    onClick: () => clicked.push('settingsTrigger')
+  });
+
+  const agentLoc = createMockLocator({
+    visible: state.agentFound,
+    attrs: { 'aria-pressed': String(Boolean(state.agentPressed)) },
+    clickError: state.agentClickError,
+    onClick: (s) => {
+      clicked.push('agentMode');
+      if (!state.agentSticky) {
+        const next = s.attrs['aria-pressed'] !== 'true';
+        s.attrs['aria-pressed'] = String(next);
+      }
+    }
+  });
+
+  const audioLoc = createMockLocator({
+    visible: state.audioVisible,
+    attrs: { 'aria-checked': String(Boolean(state.audioChecked)) },
+    clickError: state.audioClickError,
+    onClick: (s) => {
+      clicked.push('audio');
+      if (!state.audioSticky) {
+        const next = s.attrs['aria-checked'] !== 'true';
+        s.attrs['aria-checked'] = String(next);
+      }
+    }
+  });
+
+  const modelDropdownLoc = createMockLocator({
+    visible: state.dropdownVisible,
+    text: state.modelLabel,
+    clickError: state.dropdownClickError,
+    innerText: () => state.modelLabel,
+    onClick: () => clicked.push('modelDropdown')
+  });
+
+  const generateLoc = createMockLocator({
+    visible: true,
+    onClick: () => {
+      state.generateClicked = true;
+      clicked.push('generate');
+    }
+  });
+
+  const promptLoc = createMockLocator({ visible: true, value: '' });
+
+  const page = {
+    _state: state,
+    _clicked: clicked,
+    url: () => 'https://flow.google.com/project/mock',
+    keyboard: {
+      pressed: [],
+      async press(k) {
+        this.pressed.push(k);
+      },
+      async insertText() {}
+    },
+    mouse: {
+      async move() {},
+      async down() {},
+      async up() {}
+    },
+    on() {},
+    off() {},
+    async waitForLoadState() {},
+    async evaluate() {
+      return {
+        email: 'tester@example.com',
+        credits: 500,
+        hasPromptBox: true,
+        hasNewProject: false,
+        hasSignInButton: false
+      };
+    },
+    locator(selector) {
+      if (selector.includes('Ayarlar tetikleyicisi') || selector.includes('Settings trigger')) {
+        return triggerLoc;
+      }
+      if (selector.includes('right_panel_close')) {
+        return createMockLocator({ visible: false });
+      }
+      if (selector.includes('Flow ajanı') || selector.includes('Flow agent')) {
+        return agentLoc;
+      }
+      if (selector.includes('audio') || selector.includes('ses')) {
+        return audioLoc;
+      }
+      if (selector.includes('Model ailesi') || selector.includes('Select model')) {
+        return modelDropdownLoc;
+      }
+      if (selector.includes('[role="menuitem"]')) {
+        return {
+          filter({ hasText }) {
+            const match = state.modelOptions.find((lbl) =>
+              hasText instanceof RegExp ? hasText.test(lbl) : lbl.includes(String(hasText))
+            );
+            if (!match) return createMockLocator({ visible: false });
+            return createMockLocator({
+              visible: true,
+              text: match,
+              clickError: state.modelOptionClickError,
+              onClick: () => {
+                clicked.push(`modelOption:${match}`);
+                if (!state.modelSticky) {
+                  state.modelLabel = match;
+                }
+              }
+            });
+          }
+        };
+      }
+      if (selector.includes('button[role="radio"]')) {
+        return {
+          filter({ hasText }) {
+            const found = radioLocators.find((rl) =>
+              hasText instanceof RegExp ? hasText.test(rl._state.text) : rl._state.text.includes(String(hasText))
+            );
+            return found || createMockLocator({ visible: false });
+          }
+        };
+      }
+      if (selector.includes('Oluşturmaya başla') || selector.includes('Generate')) {
+        return generateLoc;
+      }
+      if (selector.includes('role="textbox"')) {
+        return promptLoc;
+      }
+      return createMockLocator({ visible: false });
+    }
+  };
+
+  return page;
+}
+
+describe('platform-aware clearing and fail-fast UI setting verification', () => {
+  it('clears fields with Meta+A on darwin and Control+A on non-darwin, falling back to Playwright fill when stale text remains', async () => {
+    assert.equal(getSelectAllShortcut('darwin'), 'Meta+A');
+    assert.equal(getSelectAllShortcut('linux'), 'Control+A');
+    assert.equal(getSelectAllShortcut('win32'), 'Control+A');
+
+    // 1) darwin: Meta+A + Backspace clears cleanly
+    const darwinLoc = createMockLocator({ value: 'stale mac prompt' });
+    const darwinKb = createMockKeyboard(darwinLoc._state, { clearOnShortcut: 'Meta+A' });
+    const darwinPage = { keyboard: darwinKb };
+    const darwinHuman = createHumanizer({ enabled: false, platform: 'darwin' });
+
+    await darwinHuman.typeText(darwinPage, darwinLoc, 'fresh mac prompt');
+    assert.deepEqual(darwinKb.pressed, ['Meta+A', 'Backspace']);
+    assert.equal(darwinLoc._state.fills.length, 0);
+    assert.equal(darwinLoc._state.value, 'fresh mac prompt');
+
+    // 2) darwin with stubborn stale text (e.g. contenteditable where shortcut didn't clear): falls back to locator.fill('')
+    const stubbornLoc = createMockLocator({ text: 'stuck stale text', isContentEditable: true });
+    stubbornLoc._state.isContentEditable = true;
+    const stubbornKb = createMockKeyboard(stubbornLoc._state, { clearOnShortcut: null });
+    const stubbornPage = { keyboard: stubbornKb };
+
+    await clearInputField(stubbornPage, stubbornLoc, { platform: 'darwin' });
+    assert.deepEqual(stubbornKb.pressed, ['Meta+A', 'Backspace']);
+    assert.deepEqual(stubbornLoc._state.fills, ['']);
+    assert.equal(stubbornLoc._state.text, '');
+
+    // 3) non-darwin (linux): Control+A + Backspace
+    const linuxLoc = createMockLocator({ value: 'stale linux prompt' });
+    const linuxKb = createMockKeyboard(linuxLoc._state, { clearOnShortcut: 'Control+A' });
+    const linuxPage = { keyboard: linuxKb };
+    const linuxHuman = createHumanizer({ enabled: false, platform: 'linux' });
+
+    await linuxHuman.typeText(linuxPage, linuxLoc, 'fresh linux prompt');
+    assert.deepEqual(linuxKb.pressed, ['Control+A', 'Backspace']);
+    assert.equal(linuxLoc._state.value, 'fresh linux prompt');
+  });
+
+  it('uses platform-aware clearing in fillPromptBox and fillLyricsBox on darwin without leaving stale text', async () => {
+    // fillPromptBox without humanizer on darwin
+    const promptLoc = createMockLocator({ text: 'old prompt text', isContentEditable: true });
+    promptLoc._state.isContentEditable = true;
+    const promptKb = createMockKeyboard(promptLoc._state, { clearOnShortcut: 'Meta+A' });
+    const promptPage = {
+      keyboard: promptKb,
+      locator: (sel) => (sel.includes('role="textbox"') ? promptLoc : createMockLocator({ visible: false }))
+    };
+
+    await fillPromptBox(promptPage, 'new prompt text', {}, null, { platform: 'darwin' });
+    assert.deepEqual(promptKb.pressed, ['Meta+A', 'Backspace']);
+    assert.equal(promptLoc._state.text, 'new prompt text');
+
+    // fillLyricsBox with clearIfEmpty=true on darwin
+    const lyricsLoc = createMockLocator({ value: 'old stale lyrics' });
+    const lyricsKb = createMockKeyboard(lyricsLoc._state, { clearOnShortcut: 'Meta+A' });
+    const lyricsPage = {
+      keyboard: lyricsKb,
+      locator: (sel) => (sel.includes('Lyrics') ? lyricsLoc : createMockLocator({ visible: false }))
+    };
+    const humanDarwin = createHumanizer({ enabled: false, platform: 'darwin' });
+
+    await fillLyricsBox(lyricsPage, '', {}, humanDarwin, { clearIfEmpty: true });
+    assert.deepEqual(lyricsKb.pressed, ['Meta+A', 'Backspace']);
+    assert.equal(lyricsLoc._state.value, '');
+
+    // fillLyricsBox typing new lyrics on darwin
+    lyricsLoc._state.value = 'another stale line';
+    lyricsKb.pressed.length = 0;
+    await fillLyricsBox(lyricsPage, 'brand new verse', {}, humanDarwin);
+    assert.deepEqual(lyricsKb.pressed, ['Meta+A', 'Backspace']);
+    assert.equal(lyricsLoc._state.value, 'brand new verse');
+  });
+
+  it('verifies setAgentMode state, preserves { found, agentMode }, and surfaces click failures', async () => {
+    const human = createHumanizer({ enabled: false });
+
+    // Toggles from false -> true
+    const okPage = createFlowSettingsMockPage({ agentFound: true, agentPressed: false });
+    const res1 = await setAgentMode(okPage, true, human);
+    assert.deepEqual(res1, { found: true, agentMode: true });
+
+    // Missing toggle returns found: false
+    const missingPage = createFlowSettingsMockPage({ agentFound: false });
+    const res2 = await setAgentMode(missingPage, false, human);
+    assert.deepEqual(res2, { found: false, agentMode: false });
+
+    // Click error is NOT swallowed and throws UI_SETTING_FAILED
+    const errPage = createFlowSettingsMockPage({
+      agentFound: true,
+      agentPressed: false,
+      agentClickError: new Error('button detached')
+    });
+    await assert.rejects(
+      () => setAgentMode(errPage, true, human),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+  });
+
+  it('applies and verifies video duration & audio in applySettingsOnPage and rejects with UI_SETTING_FAILED on any missing/failed control', async () => {
+    const human = createHumanizer({ enabled: false });
+
+    // 1) Happy path: video with duration=8, audio=false, 1080p, 9:16, veo-3.1-fast
+    const videoPage = createFlowSettingsMockPage({ modelLabel: 'Veo 3.1 Lite', audioChecked: true });
+    await applySettingsOnPage(
+      videoPage,
+      {
+        type: 'video',
+        model: { id: 'veo-3.1-fast', displayName: 'Veo 3.1 Fast', uiLabels: ['Veo 3.1 Fast'] },
+        aspectRatio: '9:16',
+        quality: '1080p',
+        count: 1,
+        duration: 8,
+        audio: false
+      },
+      human
+    );
+    assert.ok(videoPage._clicked.includes('radio:8s'));
+    assert.ok(videoPage._clicked.includes('audio'));
+    assert.equal(videoPage._state.modelLabel, 'Veo 3.1 Fast');
+
+    // 2) Hidden settings trigger -> UI_SETTING_FAILED
+    const hiddenTriggerPage = createFlowSettingsMockPage({ triggerVisible: false });
+    await assert.rejects(
+      () => applySettingsOnPage(hiddenTriggerPage, { type: 'image', aspectRatio: '16:9' }, human),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+
+    // 3) Click error on radio -> UI_SETTING_FAILED
+    const clickErrPage = createFlowSettingsMockPage({
+      radios: [
+        { text: 'Image', checked: true },
+        { text: '16:9', checked: false, clickError: new Error('intercepted') }
+      ]
+    });
+    await assert.rejects(
+      () => applySettingsOnPage(clickErrPage, { type: 'image', aspectRatio: '16:9' }, human),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+
+    // 4) Missing video duration control -> UI_SETTING_FAILED
+    const noDurationPage = createFlowSettingsMockPage({
+      radios: [
+        { text: 'Video', checked: true },
+        { text: '16:9', checked: true },
+        { text: '720p', checked: true },
+        { text: 'x1', checked: true }
+      ]
+    });
+    await assert.rejects(
+      () =>
+        applySettingsOnPage(
+          noDurationPage,
+          { type: 'video', aspectRatio: '16:9', quality: '720p', count: 1, duration: 8, audio: false },
+          human
+        ),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+
+    // 5) Audio toggle fails to change state -> UI_SETTING_FAILED
+    const stickyAudioPage = createFlowSettingsMockPage({ audioChecked: true, audioSticky: true });
+    await assert.rejects(
+      () =>
+        applySettingsOnPage(
+          stickyAudioPage,
+          { type: 'video', aspectRatio: '16:9', quality: '720p', count: 1, duration: 8, audio: false },
+          human
+        ),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+
+    // 6) Model dropdown fails to update label -> UI_SETTING_FAILED
+    const stickyModelPage = createFlowSettingsMockPage({ modelLabel: 'Nano Banana', modelSticky: true });
+    await assert.rejects(
+      () =>
+        applySettingsOnPage(
+          stickyModelPage,
+          {
+            type: 'video',
+            model: { id: 'veo-3.1-fast', displayName: 'Veo 3.1 Fast', uiLabels: ['Veo 3.1 Fast'] },
+            aspectRatio: '16:9',
+            quality: '720p',
+            count: 1,
+            duration: 5,
+            audio: true
+          },
+          human
+        ),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+  });
+
+  it('aborts runGeneration with UI_SETTING_FAILED before clickGenerateButton when agentMode or settings fail', async () => {
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-unit-flow-'));
+    try {
+      // 1) agentMode fails verification (button stays false when true requested)
+      const badAgentPage = createFlowSettingsMockPage({ agentFound: true, agentPressed: false, agentSticky: true });
+      await assert.rejects(
+        () =>
+          runGeneration({
+            type: 'video',
+            prompt: 'Test video',
+            modelId: 'veo-3.1-lite',
+            aspectRatio: '16:9',
+            quality: '720p',
+            count: 1,
+            duration: 8,
+            audio: false,
+            agentMode: true,
+            humanize: false,
+            confirmCredits: true,
+            outputDir: outDir,
+            connect: async () => ({ page: badAgentPage, disconnect: async () => {} })
+          }),
+        (err) => err.code === 'UI_SETTING_FAILED'
+      );
+      assert.equal(badAgentPage._state.generateClicked, false);
+
+      // 2) settings trigger hidden -> aborts before generate
+      const hiddenTriggerPage = createFlowSettingsMockPage({ triggerVisible: false, agentFound: true, agentPressed: false });
+      await assert.rejects(
+        () =>
+          runGeneration({
+            type: 'video',
+            prompt: 'Test video',
+            modelId: 'veo-3.1-lite',
+            aspectRatio: '16:9',
+            quality: '720p',
+            count: 1,
+            duration: 8,
+            audio: false,
+            agentMode: false,
+            humanize: false,
+            confirmCredits: true,
+            outputDir: outDir,
+            connect: async () => ({ page: hiddenTriggerPage, disconnect: async () => {} })
+          }),
+        (err) => err.code === 'UI_SETTING_FAILED'
+      );
+      assert.equal(hiddenTriggerPage._state.generateClicked, false);
+    } finally {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+
+  it('verifies Music toggleInstrumental & selectMusicModel and aborts runMusicGeneration before clickMusicGenerate on failure', async () => {
+    const human = createHumanizer({ enabled: false });
+
+    function createMusicMockPage(overrides = {}) {
+      const state = {
+        instrumentalVisible: overrides.instrumentalVisible ?? true,
+        instrumentalChecked: overrides.instrumentalChecked ?? false,
+        instrumentalSticky: overrides.instrumentalSticky ?? false,
+        instrumentalClickError: overrides.instrumentalClickError ?? null,
+        dropdownVisible: overrides.dropdownVisible ?? true,
+        modelLabel: overrides.modelLabel ?? 'Lyria 3.5',
+        modelOptions: overrides.modelOptions ?? ['Lyria 3.5', 'Lyria 3 Pro'],
+        modelSticky: overrides.modelSticky ?? false,
+        modelClickError: overrides.modelClickError ?? null,
+        generateClicked: false
+      };
+
+      const toggleLoc = createMockLocator({
+        visible: state.instrumentalVisible,
+        attrs: { 'aria-checked': String(Boolean(state.instrumentalChecked)) },
+        clickError: state.instrumentalClickError,
+        onClick: (s) => {
+          if (!state.instrumentalSticky) {
+            const next = s.attrs['aria-checked'] !== 'true';
+            s.attrs['aria-checked'] = String(next);
+          }
+        }
+      });
+
+      const dropdownLoc = createMockLocator({
+        visible: state.dropdownVisible,
+        text: state.modelLabel,
+        clickError: state.modelClickError,
+        innerText: () => state.modelLabel
+      });
+
+      const soundBoxLoc = createMockLocator({ visible: true, value: '' });
+      const lyricsBoxLoc = createMockLocator({ visible: true, value: '' });
+      const generateLoc = createMockLocator({
+        visible: true,
+        onClick: () => {
+          state.generateClicked = true;
+        }
+      });
+
+      return {
+        _state: state,
+        url: () => 'https://www.flowmusic.app/',
+        keyboard: { async press() {}, async insertText() {} },
+        mouse: { async move() {}, async down() {}, async up() {} },
+        on() {},
+        off() {},
+        async evaluate() {
+          return {
+            email: 'music@example.com',
+            credits: 500,
+            hasPromptBox: true,
+            hasSignInButton: false
+          };
+        },
+        locator(selector) {
+          if (selector.includes('Sound description')) return soundBoxLoc;
+          if (selector.includes('Toggle instrumental mode')) return toggleLoc;
+          if (selector.includes('Lyrics')) return lyricsBoxLoc;
+          if (selector.includes('button[aria-label*="Model" i]')) return dropdownLoc;
+          if (selector.includes('[role="menuitem"]')) {
+            return {
+              filter({ hasText }) {
+                const match = state.modelOptions.find((lbl) =>
+                  hasText instanceof RegExp ? hasText.test(lbl) : lbl.includes(String(hasText))
+                );
+                if (!match) return createMockLocator({ visible: false });
+                return createMockLocator({
+                  visible: true,
+                  text: match,
+                  onClick: () => {
+                    if (!state.modelSticky) state.modelLabel = match;
+                  }
+                });
+              }
+            };
+          }
+          if (selector.includes('Generate') || selector.includes('Send message')) return generateLoc;
+          return createMockLocator({ visible: false });
+        }
+      };
+    }
+
+    // 1) toggleInstrumental happy path
+    const okMusicPage = createMusicMockPage({ instrumentalChecked: false });
+    await toggleInstrumental(okMusicPage, true, human);
+    assert.equal(await okMusicPage.locator('Toggle instrumental mode').getAttribute('aria-checked'), 'true');
+
+    // 2) toggleInstrumental missing -> UI_SETTING_FAILED
+    await assert.rejects(
+      () => toggleInstrumental(createMusicMockPage({ instrumentalVisible: false }), true, human),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+
+    // 3) toggleInstrumental sticky (fails to change) -> UI_SETTING_FAILED
+    await assert.rejects(
+      () => toggleInstrumental(createMusicMockPage({ instrumentalChecked: false, instrumentalSticky: true }), true, human),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+
+    // 4) selectMusicModel happy path
+    const modelPage = createMusicMockPage({ modelLabel: 'Lyria 3.5' });
+    await selectMusicModel(modelPage, { id: 'lyria-3-pro', displayName: 'Lyria 3 Pro', uiLabels: ['Lyria 3 Pro'] }, human);
+    assert.equal(modelPage._state.modelLabel, 'Lyria 3 Pro');
+
+    // 5) selectMusicModel dropdown missing -> UI_SETTING_FAILED
+    await assert.rejects(
+      () =>
+        selectMusicModel(
+          createMusicMockPage({ dropdownVisible: false }),
+          { id: 'lyria-3-pro', displayName: 'Lyria 3 Pro', uiLabels: ['Lyria 3 Pro'] },
+          human
+        ),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+
+    // 6) selectMusicModel label fails to update -> UI_SETTING_FAILED
+    await assert.rejects(
+      () =>
+        selectMusicModel(
+          createMusicMockPage({ modelLabel: 'Lyria 3.5', modelSticky: true }),
+          { id: 'lyria-3-pro', displayName: 'Lyria 3 Pro', uiLabels: ['Lyria 3 Pro'] },
+          human
+        ),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+
+    // 7) runMusicGeneration aborts before clickMusicGenerate when toggleInstrumental or selectMusicModel fails
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-unit-music-'));
+    try {
+      const badTogglePage = createMusicMockPage({ instrumentalVisible: false });
+      await assert.rejects(
+        () =>
+          runMusicGeneration({
+            prompt: 'Synthwave track',
+            instrumental: true,
+            modelId: 'lyria-3.5',
+            humanize: false,
+            outputDir: outDir,
+            connect: async () => ({ page: badTogglePage, context: {}, disconnect: async () => {} })
+          }),
+        (err) => err.code === 'UI_SETTING_FAILED'
+      );
+      assert.equal(badTogglePage._state.generateClicked, false);
+
+      const badModelPage = createMusicMockPage({ modelLabel: 'Lyria 3.5', modelSticky: true });
+      await assert.rejects(
+        () =>
+          runMusicGeneration({
+            prompt: 'Orchestral track',
+            instrumental: false,
+            modelId: 'lyria-3-pro',
+            humanize: false,
+            confirmCredits: true,
+            outputDir: outDir,
+            connect: async () => ({ page: badModelPage, context: {}, disconnect: async () => {} })
+          }),
+        (err) => err.code === 'UI_SETTING_FAILED'
+      );
+      assert.equal(badModelPage._state.generateClicked, false);
+    } finally {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+});
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function createFakeBrowserBinary(dir, name, jsBody) {
+  const scriptPath = path.join(dir, `${name}.mjs`);
+  fs.writeFileSync(scriptPath, `#!/usr/bin/env node\n${jsBody}\n`, 'utf8');
+  fs.chmodSync(scriptPath, 0o755);
+  if (process.platform === 'win32') {
+    const cmdPath = path.join(dir, `${name}.cmd`);
+    fs.writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`, 'utf8');
+    return cmdPath;
+  }
+  return scriptPath;
+}
+
+describe('session state tracking and strict port validation', () => {
+  let prevGflowHome;
+  let unitHome;
+
+  before(() => {
+    prevGflowHome = process.env.GFLOW_HOME;
+    unitHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-browser-unit-'));
+    process.env.GFLOW_HOME = unitHome;
+  });
+
+  after(() => {
+    if (prevGflowHome === undefined) {
+      delete process.env.GFLOW_HOME;
+    } else {
+      process.env.GFLOW_HOME = prevGflowHome;
+    }
+    fs.rmSync(unitHome, { recursive: true, force: true });
+  });
+
+  it('validates cdpPort strictly across config and browser entry points and removes PowerShell/execFileSync from src/browser.js', async () => {
+    // Static guardrail: zero execFileSync or powershell.exe in src/browser.js
+    const browserSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'browser.js'), 'utf8');
+    assert.equal(browserSrc.includes('execFileSync'), false);
+    assert.equal(browserSrc.includes('powershell.exe'), false);
+
+    // getPaths exposes cdpSessionFile
+    const paths = getPaths();
+    assert.equal(paths.cdpSessionFile, path.join(unitHome, 'cdp-session.json'));
+
+    // validateCdpPort accepts valid integer bounds
+    assert.equal(validateCdpPort(1), 1);
+    assert.equal(validateCdpPort(9222), 9222);
+    assert.equal(validateCdpPort(65535), 65535);
+
+    // validateCdpPort rejects non-integers, out-of-range, and injected strings
+    for (const bad of [0, -1, 65536, 9222.5, Number.NaN, Number.POSITIVE_INFINITY, '9222', '9222; calc.exe', null, undefined, {}]) {
+      assert.throws(() => validateCdpPort(bad), /cdpPort/i);
+    }
+
+    // setConfigKey accepts valid port string and rejects invalid values
+    const updated = setConfigKey('cdpPort', '9223');
+    assert.equal(updated.cdpPort, 9223);
+    for (const bad of ['0', '-5', '70000', '9222.5', '9222; calc.exe', '', true]) {
+      assert.throws(() => setConfigKey('cdpPort', bad), /cdpPort/i);
+    }
+
+    // isCdpAlive and launchManagedChrome reject invalid ports immediately
+    await assert.rejects(() => isCdpAlive('9222; whoami'), /cdpPort/i);
+    await assert.rejects(() => isCdpAlive(0), /cdpPort/i);
+    await assert.rejects(() => launchManagedChrome({ port: '9222; whoami' }), /cdpPort/i);
+    await assert.rejects(() => launchManagedChrome({ port: 70000 }), /cdpPort/i);
+
+    // Corrupt config.json with string-injected cdpPort fails fast in loadConfig and connectToStudioPage
+    fs.writeFileSync(paths.configFile, JSON.stringify({ cdpPort: '9222; whoami' }), 'utf8');
+    assert.throws(() => loadConfig(), /cdpPort/i);
+    await assert.rejects(() => connectToStudioPage({ autoLaunch: false }), /cdpPort/i);
+
+    // CLI also fails fast with malformed cdpPort in config.json
+    const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-bad-port-'));
+    try {
+      fs.writeFileSync(path.join(cliHome, 'config.json'), JSON.stringify({ cdpPort: '9222; calc.exe' }), 'utf8');
+      assert.throws(() => {
+        execFileSync(process.execPath, [BIN, 'config', 'show', '--json'], {
+          env: { ...process.env, GFLOW_HOME: cliHome, NO_COLOR: '1' },
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe']
+        });
+      });
+    } finally {
+      fs.rmSync(cliHome, { recursive: true, force: true });
+    }
+
+    // Restore valid cdpPort via setConfigKey
+    setConfigKey('cdpPort', '9222');
+    assert.equal(loadConfig().cdpPort, 9222);
+  });
+
+  it('tracks session state in cdp-session.json, detects --headless=new via session file, and restarts headed by closing old PID', async () => {
+    const port = await getFreePort();
+    const fakeBrowser = createFakeBrowserBinary(
+      unitHome,
+      'fake-cdp-browser',
+      `
+import http from 'node:http';
+const portArg = process.argv.find((a) => a.startsWith('--remote-debugging-port='));
+const port = Number(portArg.split('=')[1]);
+const server = http.createServer((req, res) => {
+  if (req.url === '/json/version') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      Browser: 'Chrome/130.0.0.0',
+      'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36'
+    }));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+server.listen(port, '127.0.0.1');
+process.on('SIGTERM', () => {
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 100).unref();
+});
+`
+    );
+
+    saveConfig({ cdpPort: port, chromePath: fakeBrowser, headless: true });
+    const { cdpSessionFile } = getPaths();
+    let firstPid = null;
+    let secondPid = null;
+
+    try {
+      // 1) Launch headless browser -> writes cdp-session.json
+      const first = await launchManagedChrome({ port, headless: true });
+      firstPid = first.pid;
+      assert.equal(first.alreadyRunning, false);
+      assert.equal(first.headless, true);
+      assert.ok(isPidAlive(firstPid));
+      assert.ok(fs.existsSync(cdpSessionFile));
+
+      const session1 = JSON.parse(fs.readFileSync(cdpSessionFile, 'utf8'));
+      assert.equal(session1.pid, firstPid);
+      assert.equal(session1.port, port);
+      assert.equal(session1.headless, true);
+      assert.equal(session1.executablePath, fakeBrowser);
+      assert.ok(typeof session1.startedAt === 'string' && session1.startedAt.length > 0);
+
+      // 2) Re-checking headless returns alreadyRunning=true, headless=true even though User-Agent has no HeadlessChrome
+      const reused = await launchManagedChrome({ port, headless: true });
+      assert.equal(reused.alreadyRunning, true);
+      assert.equal(reused.headless, true);
+
+      // 3) Requesting headed (headless: false) closes the headless PID via fallback and launches a new visible process
+      const restarted = await launchManagedChrome({ port, headless: false });
+      secondPid = restarted.pid;
+      assert.equal(restarted.alreadyRunning, false);
+      assert.equal(restarted.headless, false);
+      assert.notEqual(secondPid, firstPid);
+      assert.equal(isPidAlive(firstPid), false);
+      assert.ok(isPidAlive(secondPid));
+
+      const session2 = JSON.parse(fs.readFileSync(cdpSessionFile, 'utf8'));
+      assert.equal(session2.pid, secondPid);
+      assert.equal(session2.port, port);
+      assert.equal(session2.headless, false);
+    } finally {
+      for (const pid of [firstPid, secondPid]) {
+        if (pid && isPidAlive(pid)) {
+          try {
+            process.kill(pid, 'SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      }
+      fs.rmSync(cdpSessionFile, { force: true });
+    }
+  });
+
+  it('terminates hanging browser child process on startup timeout (including SIGKILL escalation) and leaves no session file', async () => {
+    const port = await getFreePort();
+    const pidFile = path.join(unitHome, 'hanging-child.pid');
+    const hangBrowser = createFakeBrowserBinary(
+      unitHome,
+      'hang-cdp-browser',
+      `
+import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), 'utf8');
+process.on('SIGTERM', () => {});
+setInterval(() => {}, 1000);
+`
+    );
+
+    saveConfig({ cdpPort: port, chromePath: hangBrowser, headless: true });
+    const { cdpSessionFile } = getPaths();
+    fs.rmSync(cdpSessionFile, { force: true });
+    fs.rmSync(pidFile, { force: true });
+
+    await assert.rejects(
+      () => launchManagedChrome({ port, headless: true, startupTimeoutMs: 500 }),
+      /yanıt vermedi/i
+    );
+
+    assert.equal(fs.existsSync(cdpSessionFile), false);
+    assert.ok(fs.existsSync(pidFile));
+    const spawnedPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    assert.equal(isPidAlive(spawnedPid), false);
+  });
+
+  it('cleans up CDP connection and newly launched browser when connectOverCDP or page.goto throws in connectToStudioPage', async () => {
+    const port = await getFreePort();
+    const pidFile = path.join(unitHome, 'nav-err-browser.pid');
+    const fakeBrowser = createFakeBrowserBinary(
+      unitHome,
+      'nav-err-browser',
+      `
+import fs from 'node:fs';
+import http from 'node:http';
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), 'utf8');
+const portArg = process.argv.find((a) => a.startsWith('--remote-debugging-port='));
+const port = Number(portArg.split('=')[1]);
+const server = http.createServer((req, res) => {
+  if (req.url === '/json/version') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      Browser: 'Chrome/130.0.0.0',
+      'User-Agent': 'Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36'
+    }));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+server.listen(port, '127.0.0.1');
+process.on('SIGTERM', () => {
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 100).unref();
+});
+`
+    );
+
+    saveConfig({ cdpPort: port, chromePath: fakeBrowser, headless: true, keepBrowserAlive: false });
+    const { cdpSessionFile } = getPaths();
+
+    // Case 1: connectOverCDP throws (fake server has no WS debugger URL)
+    fs.rmSync(pidFile, { force: true });
+    await assert.rejects(() => connectToStudioPage({ studio: 'flow', autoLaunch: true, headless: true }));
+    const pid1 = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    assert.equal(isPidAlive(pid1), false);
+    assert.equal(fs.existsSync(cdpSessionFile), false);
+
+    // Case 2: connectOverCDP succeeds but page.goto throws -> closes Playwright browser and terminates spawned process
+    fs.rmSync(pidFile, { force: true });
+    let browserClosed = false;
+    const origConnectOverCDP = chromium.connectOverCDP;
+    chromium.connectOverCDP = async () => ({
+      contexts: () => [
+        {
+          pages: () => [],
+          newPage: async () => ({
+            url: () => 'about:blank',
+            goto: async () => {
+              throw new Error('Simulated navigation timeout');
+            }
+          })
+        }
+      ],
+      newBrowserCDPSession: async () => ({
+        send: async () => {
+          throw new Error('CDP close unavailable');
+        }
+      }),
+      close: async () => {
+        browserClosed = true;
+      }
+    });
+
+    try {
+      await assert.rejects(
+        () => connectToStudioPage({ studio: 'flow', autoLaunch: true, headless: true }),
+        /Simulated navigation timeout/
+      );
+    } finally {
+      chromium.connectOverCDP = origConnectOverCDP;
+    }
+
+    assert.equal(browserClosed, true);
+    const pid2 = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    assert.equal(isPidAlive(pid2), false);
+    assert.equal(fs.existsSync(cdpSessionFile), false);
   });
 });
 
