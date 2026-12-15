@@ -25,8 +25,24 @@ import {
   recordAsset,
   searchAssets
 } from '../src/catalog.js';
-import { createHumanizer } from '../src/humanizer.js';
+import {
+  applySettingsOnPage,
+  fillPromptBox,
+  runGeneration,
+  setAgentMode
+} from '../src/flow-driver.js';
+import {
+  clearInputField,
+  createHumanizer,
+  getSelectAllShortcut
+} from '../src/humanizer.js';
 import { estimateCredits, loadCachedModels, saveCachedModels } from '../src/models.js';
+import {
+  fillLyricsBox,
+  runMusicGeneration,
+  selectMusicModel,
+  toggleInstrumental
+} from '../src/music-driver.js';
 import { deletePreset, getPreset, savePreset } from '../src/presets.js';
 
 const execFileAsync = promisify(execFile);
@@ -1219,6 +1235,711 @@ describe('catalog hardening unit tests', () => {
     assert.deepEqual(searchAssets('Save', { limit: -1 }), []);
     assert.ok(searchAssets('Save', { limit: undefined }).length > 0);
     assert.ok(searchAssets('Save', { limit: Number.NaN }).length > 0);
+  });
+});
+
+// --- Mock Playwright helpers for unit testing ---
+
+function createMockLocator(spec = {}) {
+  const state = {
+    visible: spec.visible ?? true,
+    value: spec.value ?? '',
+    text: spec.text ?? '',
+    attrs: { ...(spec.attrs || {}) },
+    clicks: 0,
+    fills: [],
+    ...spec.state
+  };
+
+  const loc = {
+    _state: state,
+    first() {
+      return loc;
+    },
+    last() {
+      return loc;
+    },
+    filter({ hasText } = {}) {
+      if (typeof spec.filter === 'function') {
+        return spec.filter(hasText);
+      }
+      if (!hasText) return loc;
+      const matches = hasText instanceof RegExp ? hasText.test(state.text) : state.text.includes(String(hasText));
+      return matches ? loc : createMockLocator({ visible: false });
+    },
+    async isVisible() {
+      return Boolean(typeof spec.isVisible === 'function' ? spec.isVisible(state) : state.visible);
+    },
+    async click() {
+      state.clicks++;
+      if (spec.clickError) throw spec.clickError;
+      if (typeof spec.onClick === 'function') await spec.onClick(state);
+    },
+    async getAttribute(name) {
+      if (typeof spec.getAttribute === 'function') return spec.getAttribute(name, state);
+      return name in state.attrs ? state.attrs[name] : null;
+    },
+    async innerText() {
+      if (typeof spec.innerText === 'function') return spec.innerText(state);
+      return state.text;
+    },
+    async textContent() {
+      return state.text;
+    },
+    async inputValue() {
+      if (spec.isContentEditable) throw new Error('Element is not an <input>, <textarea> or <select>');
+      return state.value;
+    },
+    async fill(nextVal) {
+      state.fills.push(nextVal);
+      if (spec.isContentEditable) {
+        state.text = nextVal;
+      } else {
+        state.value = nextVal;
+      }
+    },
+    async scrollIntoViewIfNeeded() {},
+    async boundingBox() {
+      return null;
+    },
+    async waitFor() {},
+    async count() {
+      return state.visible ? 1 : 0;
+    }
+  };
+  return loc;
+}
+
+function createMockKeyboard(fieldState, { clearOnShortcut = null } = {}) {
+  const pressed = [];
+  const inserted = [];
+  let selectedAll = false;
+
+  return {
+    pressed,
+    inserted,
+    async press(key) {
+      pressed.push(key);
+      if (clearOnShortcut && key === clearOnShortcut) {
+        selectedAll = true;
+      } else if (key === 'Backspace' && selectedAll) {
+        if (fieldState.isContentEditable) fieldState.text = '';
+        else fieldState.value = '';
+        selectedAll = false;
+      } else {
+        selectedAll = false;
+      }
+    },
+    async insertText(txt) {
+      inserted.push(txt);
+      if (fieldState.isContentEditable) fieldState.text += txt;
+      else fieldState.value += txt;
+    }
+  };
+}
+
+function createFlowSettingsMockPage(overrides = {}) {
+  const clicked = [];
+  const state = {
+    triggerVisible: overrides.triggerVisible ?? true,
+    triggerClickError: overrides.triggerClickError ?? null,
+    agentFound: overrides.agentFound ?? true,
+    agentPressed: overrides.agentPressed ?? false,
+    agentSticky: overrides.agentSticky ?? false,
+    agentClickError: overrides.agentClickError ?? null,
+    generateClicked: false,
+    modelLabel: overrides.modelLabel ?? 'Nano Banana',
+    dropdownVisible: overrides.dropdownVisible ?? true,
+    dropdownClickError: overrides.dropdownClickError ?? null,
+    modelOptions: overrides.modelOptions ?? ['Nano Banana', 'Veo 3.1 Lite', 'Veo 3.1 Fast'],
+    modelOptionClickError: overrides.modelOptionClickError ?? null,
+    modelSticky: overrides.modelSticky ?? false,
+    audioVisible: overrides.audioVisible ?? true,
+    audioChecked: overrides.audioChecked ?? true,
+    audioSticky: overrides.audioSticky ?? false,
+    audioClickError: overrides.audioClickError ?? null,
+    radios: overrides.radios ?? [
+      { text: 'Image', checked: true },
+      { text: 'Video', checked: false },
+      { text: '16:9', checked: true },
+      { text: '9:16', checked: false },
+      { text: '1:1', checked: false },
+      { text: 'Standard', checked: true },
+      { text: '720p', checked: false },
+      { text: '1080p', checked: false },
+      { text: 'x1', checked: true },
+      { text: 'x2', checked: false },
+      { text: '5s', checked: true },
+      { text: '8s', checked: false }
+    ]
+  };
+
+  const radioLocators = state.radios.map((r) =>
+    createMockLocator({
+      visible: r.visible ?? true,
+      text: r.text,
+      attrs: { 'aria-checked': String(Boolean(r.checked)) },
+      clickError: r.clickError ?? null,
+      onClick: (s) => {
+        clicked.push(`radio:${r.text}`);
+        if (!r.sticky) {
+          s.attrs['aria-checked'] = 'true';
+        }
+      }
+    })
+  );
+
+  const triggerLoc = createMockLocator({
+    visible: state.triggerVisible,
+    clickError: state.triggerClickError,
+    onClick: () => clicked.push('settingsTrigger')
+  });
+
+  const agentLoc = createMockLocator({
+    visible: state.agentFound,
+    attrs: { 'aria-pressed': String(Boolean(state.agentPressed)) },
+    clickError: state.agentClickError,
+    onClick: (s) => {
+      clicked.push('agentMode');
+      if (!state.agentSticky) {
+        const next = s.attrs['aria-pressed'] !== 'true';
+        s.attrs['aria-pressed'] = String(next);
+      }
+    }
+  });
+
+  const audioLoc = createMockLocator({
+    visible: state.audioVisible,
+    attrs: { 'aria-checked': String(Boolean(state.audioChecked)) },
+    clickError: state.audioClickError,
+    onClick: (s) => {
+      clicked.push('audio');
+      if (!state.audioSticky) {
+        const next = s.attrs['aria-checked'] !== 'true';
+        s.attrs['aria-checked'] = String(next);
+      }
+    }
+  });
+
+  const modelDropdownLoc = createMockLocator({
+    visible: state.dropdownVisible,
+    text: state.modelLabel,
+    clickError: state.dropdownClickError,
+    innerText: () => state.modelLabel,
+    onClick: () => clicked.push('modelDropdown')
+  });
+
+  const generateLoc = createMockLocator({
+    visible: true,
+    onClick: () => {
+      state.generateClicked = true;
+      clicked.push('generate');
+    }
+  });
+
+  const promptLoc = createMockLocator({ visible: true, value: '' });
+
+  const page = {
+    _state: state,
+    _clicked: clicked,
+    url: () => 'https://flow.google.com/project/mock',
+    keyboard: {
+      pressed: [],
+      async press(k) {
+        this.pressed.push(k);
+      },
+      async insertText() {}
+    },
+    mouse: {
+      async move() {},
+      async down() {},
+      async up() {}
+    },
+    on() {},
+    off() {},
+    async waitForLoadState() {},
+    async evaluate() {
+      return {
+        email: 'tester@example.com',
+        credits: 500,
+        hasPromptBox: true,
+        hasNewProject: false,
+        hasSignInButton: false
+      };
+    },
+    locator(selector) {
+      if (selector.includes('Ayarlar tetikleyicisi') || selector.includes('Settings trigger')) {
+        return triggerLoc;
+      }
+      if (selector.includes('right_panel_close')) {
+        return createMockLocator({ visible: false });
+      }
+      if (selector.includes('Flow ajanı') || selector.includes('Flow agent')) {
+        return agentLoc;
+      }
+      if (selector.includes('audio') || selector.includes('ses')) {
+        return audioLoc;
+      }
+      if (selector.includes('Model ailesi') || selector.includes('Select model')) {
+        return modelDropdownLoc;
+      }
+      if (selector.includes('[role="menuitem"]')) {
+        return {
+          filter({ hasText }) {
+            const match = state.modelOptions.find((lbl) =>
+              hasText instanceof RegExp ? hasText.test(lbl) : lbl.includes(String(hasText))
+            );
+            if (!match) return createMockLocator({ visible: false });
+            return createMockLocator({
+              visible: true,
+              text: match,
+              clickError: state.modelOptionClickError,
+              onClick: () => {
+                clicked.push(`modelOption:${match}`);
+                if (!state.modelSticky) {
+                  state.modelLabel = match;
+                }
+              }
+            });
+          }
+        };
+      }
+      if (selector.includes('button[role="radio"]')) {
+        return {
+          filter({ hasText }) {
+            const found = radioLocators.find((rl) =>
+              hasText instanceof RegExp ? hasText.test(rl._state.text) : rl._state.text.includes(String(hasText))
+            );
+            return found || createMockLocator({ visible: false });
+          }
+        };
+      }
+      if (selector.includes('Oluşturmaya başla') || selector.includes('Generate')) {
+        return generateLoc;
+      }
+      if (selector.includes('role="textbox"')) {
+        return promptLoc;
+      }
+      return createMockLocator({ visible: false });
+    }
+  };
+
+  return page;
+}
+
+describe('platform-aware clearing and fail-fast UI setting verification', () => {
+  it('clears fields with Meta+A on darwin and Control+A on non-darwin, falling back to Playwright fill when stale text remains', async () => {
+    assert.equal(getSelectAllShortcut('darwin'), 'Meta+A');
+    assert.equal(getSelectAllShortcut('linux'), 'Control+A');
+    assert.equal(getSelectAllShortcut('win32'), 'Control+A');
+
+    // 1) darwin: Meta+A + Backspace clears cleanly
+    const darwinLoc = createMockLocator({ value: 'stale mac prompt' });
+    const darwinKb = createMockKeyboard(darwinLoc._state, { clearOnShortcut: 'Meta+A' });
+    const darwinPage = { keyboard: darwinKb };
+    const darwinHuman = createHumanizer({ enabled: false, platform: 'darwin' });
+
+    await darwinHuman.typeText(darwinPage, darwinLoc, 'fresh mac prompt');
+    assert.deepEqual(darwinKb.pressed, ['Meta+A', 'Backspace']);
+    assert.equal(darwinLoc._state.fills.length, 0);
+    assert.equal(darwinLoc._state.value, 'fresh mac prompt');
+
+    // 2) darwin with stubborn stale text (e.g. contenteditable where shortcut didn't clear): falls back to locator.fill('')
+    const stubbornLoc = createMockLocator({ text: 'stuck stale text', isContentEditable: true });
+    stubbornLoc._state.isContentEditable = true;
+    const stubbornKb = createMockKeyboard(stubbornLoc._state, { clearOnShortcut: null });
+    const stubbornPage = { keyboard: stubbornKb };
+
+    await clearInputField(stubbornPage, stubbornLoc, { platform: 'darwin' });
+    assert.deepEqual(stubbornKb.pressed, ['Meta+A', 'Backspace']);
+    assert.deepEqual(stubbornLoc._state.fills, ['']);
+    assert.equal(stubbornLoc._state.text, '');
+
+    // 3) non-darwin (linux): Control+A + Backspace
+    const linuxLoc = createMockLocator({ value: 'stale linux prompt' });
+    const linuxKb = createMockKeyboard(linuxLoc._state, { clearOnShortcut: 'Control+A' });
+    const linuxPage = { keyboard: linuxKb };
+    const linuxHuman = createHumanizer({ enabled: false, platform: 'linux' });
+
+    await linuxHuman.typeText(linuxPage, linuxLoc, 'fresh linux prompt');
+    assert.deepEqual(linuxKb.pressed, ['Control+A', 'Backspace']);
+    assert.equal(linuxLoc._state.value, 'fresh linux prompt');
+  });
+
+  it('uses platform-aware clearing in fillPromptBox and fillLyricsBox on darwin without leaving stale text', async () => {
+    // fillPromptBox without humanizer on darwin
+    const promptLoc = createMockLocator({ text: 'old prompt text', isContentEditable: true });
+    promptLoc._state.isContentEditable = true;
+    const promptKb = createMockKeyboard(promptLoc._state, { clearOnShortcut: 'Meta+A' });
+    const promptPage = {
+      keyboard: promptKb,
+      locator: (sel) => (sel.includes('role="textbox"') ? promptLoc : createMockLocator({ visible: false }))
+    };
+
+    await fillPromptBox(promptPage, 'new prompt text', {}, null, { platform: 'darwin' });
+    assert.deepEqual(promptKb.pressed, ['Meta+A', 'Backspace']);
+    assert.equal(promptLoc._state.text, 'new prompt text');
+
+    // fillLyricsBox with clearIfEmpty=true on darwin
+    const lyricsLoc = createMockLocator({ value: 'old stale lyrics' });
+    const lyricsKb = createMockKeyboard(lyricsLoc._state, { clearOnShortcut: 'Meta+A' });
+    const lyricsPage = {
+      keyboard: lyricsKb,
+      locator: (sel) => (sel.includes('Lyrics') ? lyricsLoc : createMockLocator({ visible: false }))
+    };
+    const humanDarwin = createHumanizer({ enabled: false, platform: 'darwin' });
+
+    await fillLyricsBox(lyricsPage, '', {}, humanDarwin, { clearIfEmpty: true });
+    assert.deepEqual(lyricsKb.pressed, ['Meta+A', 'Backspace']);
+    assert.equal(lyricsLoc._state.value, '');
+
+    // fillLyricsBox typing new lyrics on darwin
+    lyricsLoc._state.value = 'another stale line';
+    lyricsKb.pressed.length = 0;
+    await fillLyricsBox(lyricsPage, 'brand new verse', {}, humanDarwin);
+    assert.deepEqual(lyricsKb.pressed, ['Meta+A', 'Backspace']);
+    assert.equal(lyricsLoc._state.value, 'brand new verse');
+  });
+
+  it('verifies setAgentMode state, preserves { found, agentMode }, and surfaces click failures', async () => {
+    const human = createHumanizer({ enabled: false });
+
+    // Toggles from false -> true
+    const okPage = createFlowSettingsMockPage({ agentFound: true, agentPressed: false });
+    const res1 = await setAgentMode(okPage, true, human);
+    assert.deepEqual(res1, { found: true, agentMode: true });
+
+    // Missing toggle returns found: false
+    const missingPage = createFlowSettingsMockPage({ agentFound: false });
+    const res2 = await setAgentMode(missingPage, false, human);
+    assert.deepEqual(res2, { found: false, agentMode: false });
+
+    // Click error is NOT swallowed and throws UI_SETTING_FAILED
+    const errPage = createFlowSettingsMockPage({
+      agentFound: true,
+      agentPressed: false,
+      agentClickError: new Error('button detached')
+    });
+    await assert.rejects(
+      () => setAgentMode(errPage, true, human),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+  });
+
+  it('applies and verifies video duration & audio in applySettingsOnPage and rejects with UI_SETTING_FAILED on any missing/failed control', async () => {
+    const human = createHumanizer({ enabled: false });
+
+    // 1) Happy path: video with duration=8, audio=false, 1080p, 9:16, veo-3.1-fast
+    const videoPage = createFlowSettingsMockPage({ modelLabel: 'Veo 3.1 Lite', audioChecked: true });
+    await applySettingsOnPage(
+      videoPage,
+      {
+        type: 'video',
+        model: { id: 'veo-3.1-fast', displayName: 'Veo 3.1 Fast', uiLabels: ['Veo 3.1 Fast'] },
+        aspectRatio: '9:16',
+        quality: '1080p',
+        count: 1,
+        duration: 8,
+        audio: false
+      },
+      human
+    );
+    assert.ok(videoPage._clicked.includes('radio:8s'));
+    assert.ok(videoPage._clicked.includes('audio'));
+    assert.equal(videoPage._state.modelLabel, 'Veo 3.1 Fast');
+
+    // 2) Hidden settings trigger -> UI_SETTING_FAILED
+    const hiddenTriggerPage = createFlowSettingsMockPage({ triggerVisible: false });
+    await assert.rejects(
+      () => applySettingsOnPage(hiddenTriggerPage, { type: 'image', aspectRatio: '16:9' }, human),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+
+    // 3) Click error on radio -> UI_SETTING_FAILED
+    const clickErrPage = createFlowSettingsMockPage({
+      radios: [
+        { text: 'Image', checked: true },
+        { text: '16:9', checked: false, clickError: new Error('intercepted') }
+      ]
+    });
+    await assert.rejects(
+      () => applySettingsOnPage(clickErrPage, { type: 'image', aspectRatio: '16:9' }, human),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+
+    // 4) Missing video duration control -> UI_SETTING_FAILED
+    const noDurationPage = createFlowSettingsMockPage({
+      radios: [
+        { text: 'Video', checked: true },
+        { text: '16:9', checked: true },
+        { text: '720p', checked: true },
+        { text: 'x1', checked: true }
+      ]
+    });
+    await assert.rejects(
+      () =>
+        applySettingsOnPage(
+          noDurationPage,
+          { type: 'video', aspectRatio: '16:9', quality: '720p', count: 1, duration: 8, audio: false },
+          human
+        ),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+
+    // 5) Audio toggle fails to change state -> UI_SETTING_FAILED
+    const stickyAudioPage = createFlowSettingsMockPage({ audioChecked: true, audioSticky: true });
+    await assert.rejects(
+      () =>
+        applySettingsOnPage(
+          stickyAudioPage,
+          { type: 'video', aspectRatio: '16:9', quality: '720p', count: 1, duration: 8, audio: false },
+          human
+        ),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+
+    // 6) Model dropdown fails to update label -> UI_SETTING_FAILED
+    const stickyModelPage = createFlowSettingsMockPage({ modelLabel: 'Nano Banana', modelSticky: true });
+    await assert.rejects(
+      () =>
+        applySettingsOnPage(
+          stickyModelPage,
+          {
+            type: 'video',
+            model: { id: 'veo-3.1-fast', displayName: 'Veo 3.1 Fast', uiLabels: ['Veo 3.1 Fast'] },
+            aspectRatio: '16:9',
+            quality: '720p',
+            count: 1,
+            duration: 5,
+            audio: true
+          },
+          human
+        ),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+  });
+
+  it('aborts runGeneration with UI_SETTING_FAILED before clickGenerateButton when agentMode or settings fail', async () => {
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-unit-flow-'));
+    try {
+      // 1) agentMode fails verification (button stays false when true requested)
+      const badAgentPage = createFlowSettingsMockPage({ agentFound: true, agentPressed: false, agentSticky: true });
+      await assert.rejects(
+        () =>
+          runGeneration({
+            type: 'video',
+            prompt: 'Test video',
+            modelId: 'veo-3.1-lite',
+            aspectRatio: '16:9',
+            quality: '720p',
+            count: 1,
+            duration: 8,
+            audio: false,
+            agentMode: true,
+            humanize: false,
+            confirmCredits: true,
+            outputDir: outDir,
+            connect: async () => ({ page: badAgentPage, disconnect: async () => {} })
+          }),
+        (err) => err.code === 'UI_SETTING_FAILED'
+      );
+      assert.equal(badAgentPage._state.generateClicked, false);
+
+      // 2) settings trigger hidden -> aborts before generate
+      const hiddenTriggerPage = createFlowSettingsMockPage({ triggerVisible: false, agentFound: true, agentPressed: false });
+      await assert.rejects(
+        () =>
+          runGeneration({
+            type: 'video',
+            prompt: 'Test video',
+            modelId: 'veo-3.1-lite',
+            aspectRatio: '16:9',
+            quality: '720p',
+            count: 1,
+            duration: 8,
+            audio: false,
+            agentMode: false,
+            humanize: false,
+            confirmCredits: true,
+            outputDir: outDir,
+            connect: async () => ({ page: hiddenTriggerPage, disconnect: async () => {} })
+          }),
+        (err) => err.code === 'UI_SETTING_FAILED'
+      );
+      assert.equal(hiddenTriggerPage._state.generateClicked, false);
+    } finally {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+
+  it('verifies Music toggleInstrumental & selectMusicModel and aborts runMusicGeneration before clickMusicGenerate on failure', async () => {
+    const human = createHumanizer({ enabled: false });
+
+    function createMusicMockPage(overrides = {}) {
+      const state = {
+        instrumentalVisible: overrides.instrumentalVisible ?? true,
+        instrumentalChecked: overrides.instrumentalChecked ?? false,
+        instrumentalSticky: overrides.instrumentalSticky ?? false,
+        instrumentalClickError: overrides.instrumentalClickError ?? null,
+        dropdownVisible: overrides.dropdownVisible ?? true,
+        modelLabel: overrides.modelLabel ?? 'Lyria 3.5',
+        modelOptions: overrides.modelOptions ?? ['Lyria 3.5', 'Lyria 3 Pro'],
+        modelSticky: overrides.modelSticky ?? false,
+        modelClickError: overrides.modelClickError ?? null,
+        generateClicked: false
+      };
+
+      const toggleLoc = createMockLocator({
+        visible: state.instrumentalVisible,
+        attrs: { 'aria-checked': String(Boolean(state.instrumentalChecked)) },
+        clickError: state.instrumentalClickError,
+        onClick: (s) => {
+          if (!state.instrumentalSticky) {
+            const next = s.attrs['aria-checked'] !== 'true';
+            s.attrs['aria-checked'] = String(next);
+          }
+        }
+      });
+
+      const dropdownLoc = createMockLocator({
+        visible: state.dropdownVisible,
+        text: state.modelLabel,
+        clickError: state.modelClickError,
+        innerText: () => state.modelLabel
+      });
+
+      const soundBoxLoc = createMockLocator({ visible: true, value: '' });
+      const lyricsBoxLoc = createMockLocator({ visible: true, value: '' });
+      const generateLoc = createMockLocator({
+        visible: true,
+        onClick: () => {
+          state.generateClicked = true;
+        }
+      });
+
+      return {
+        _state: state,
+        url: () => 'https://www.flowmusic.app/',
+        keyboard: { async press() {}, async insertText() {} },
+        mouse: { async move() {}, async down() {}, async up() {} },
+        on() {},
+        off() {},
+        async evaluate() {
+          return {
+            email: 'music@example.com',
+            credits: 500,
+            hasPromptBox: true,
+            hasSignInButton: false
+          };
+        },
+        locator(selector) {
+          if (selector.includes('Sound description')) return soundBoxLoc;
+          if (selector.includes('Toggle instrumental mode')) return toggleLoc;
+          if (selector.includes('Lyrics')) return lyricsBoxLoc;
+          if (selector.includes('button[aria-label*="Model" i]')) return dropdownLoc;
+          if (selector.includes('[role="menuitem"]')) {
+            return {
+              filter({ hasText }) {
+                const match = state.modelOptions.find((lbl) =>
+                  hasText instanceof RegExp ? hasText.test(lbl) : lbl.includes(String(hasText))
+                );
+                if (!match) return createMockLocator({ visible: false });
+                return createMockLocator({
+                  visible: true,
+                  text: match,
+                  onClick: () => {
+                    if (!state.modelSticky) state.modelLabel = match;
+                  }
+                });
+              }
+            };
+          }
+          if (selector.includes('Generate') || selector.includes('Send message')) return generateLoc;
+          return createMockLocator({ visible: false });
+        }
+      };
+    }
+
+    // 1) toggleInstrumental happy path
+    const okMusicPage = createMusicMockPage({ instrumentalChecked: false });
+    await toggleInstrumental(okMusicPage, true, human);
+    assert.equal(await okMusicPage.locator('Toggle instrumental mode').getAttribute('aria-checked'), 'true');
+
+    // 2) toggleInstrumental missing -> UI_SETTING_FAILED
+    await assert.rejects(
+      () => toggleInstrumental(createMusicMockPage({ instrumentalVisible: false }), true, human),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+
+    // 3) toggleInstrumental sticky (fails to change) -> UI_SETTING_FAILED
+    await assert.rejects(
+      () => toggleInstrumental(createMusicMockPage({ instrumentalChecked: false, instrumentalSticky: true }), true, human),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+
+    // 4) selectMusicModel happy path
+    const modelPage = createMusicMockPage({ modelLabel: 'Lyria 3.5' });
+    await selectMusicModel(modelPage, { id: 'lyria-3-pro', displayName: 'Lyria 3 Pro', uiLabels: ['Lyria 3 Pro'] }, human);
+    assert.equal(modelPage._state.modelLabel, 'Lyria 3 Pro');
+
+    // 5) selectMusicModel dropdown missing -> UI_SETTING_FAILED
+    await assert.rejects(
+      () =>
+        selectMusicModel(
+          createMusicMockPage({ dropdownVisible: false }),
+          { id: 'lyria-3-pro', displayName: 'Lyria 3 Pro', uiLabels: ['Lyria 3 Pro'] },
+          human
+        ),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+
+    // 6) selectMusicModel label fails to update -> UI_SETTING_FAILED
+    await assert.rejects(
+      () =>
+        selectMusicModel(
+          createMusicMockPage({ modelLabel: 'Lyria 3.5', modelSticky: true }),
+          { id: 'lyria-3-pro', displayName: 'Lyria 3 Pro', uiLabels: ['Lyria 3 Pro'] },
+          human
+        ),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+
+    // 7) runMusicGeneration aborts before clickMusicGenerate when toggleInstrumental or selectMusicModel fails
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-unit-music-'));
+    try {
+      const badTogglePage = createMusicMockPage({ instrumentalVisible: false });
+      await assert.rejects(
+        () =>
+          runMusicGeneration({
+            prompt: 'Synthwave track',
+            instrumental: true,
+            modelId: 'lyria-3.5',
+            humanize: false,
+            outputDir: outDir,
+            connect: async () => ({ page: badTogglePage, context: {}, disconnect: async () => {} })
+          }),
+        (err) => err.code === 'UI_SETTING_FAILED'
+      );
+      assert.equal(badTogglePage._state.generateClicked, false);
+
+      const badModelPage = createMusicMockPage({ modelLabel: 'Lyria 3.5', modelSticky: true });
+      await assert.rejects(
+        () =>
+          runMusicGeneration({
+            prompt: 'Orchestral track',
+            instrumental: false,
+            modelId: 'lyria-3-pro',
+            humanize: false,
+            confirmCredits: true,
+            outputDir: outDir,
+            connect: async () => ({ page: badModelPage, context: {}, disconnect: async () => {} })
+          }),
+        (err) => err.code === 'UI_SETTING_FAILED'
+      );
+      assert.equal(badModelPage._state.generateClicked, false);
+    } finally {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
   });
 });
 

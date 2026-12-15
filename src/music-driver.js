@@ -3,7 +3,7 @@ import path from 'node:path';
 import { connectToStudioPage, launchManagedChrome } from './browser.js';
 import { ensureDirs, loadConfig } from './config.js';
 import { dismissModals, isMockMode } from './flow-driver.js';
-import { createHumanizer } from './humanizer.js';
+import { clearInputField, createHumanizer } from './humanizer.js';
 import { createMediaCaptureController } from './media-capture.js';
 import { resolveModel } from './models.js';
 
@@ -178,7 +178,8 @@ export async function runMusicGeneration(spec) {
   const cfg = loadConfig();
   const model = resolveModel(modelId, 'music');
   const customSelectors = loadMusicSelectors();
-  const conn = await connectToStudioPage({
+  const connect = spec.connect || connectToStudioPage;
+  const conn = await connect({
     studio: 'music',
     autoLaunch: true,
     targetUrl: cfg.musicUrl,
@@ -477,46 +478,148 @@ async function openComposePanel(page, human) {
   return await soundBox.isVisible().catch(() => false);
 }
 
-async function toggleInstrumental(page, enabled, human) {
+function createUiSettingError(message, details = {}) {
+  const err = new Error(message);
+  err.code = 'UI_SETTING_FAILED';
+  err.details = details;
+  return err;
+}
+
+async function readMusicToggleState(locator) {
+  const ariaPressed = await locator.getAttribute('aria-pressed').catch(() => null);
+  if (ariaPressed === 'true' || ariaPressed === 'false') {
+    return ariaPressed === 'true';
+  }
+  const ariaChecked = await locator.getAttribute('aria-checked').catch(() => null);
+  if (ariaChecked === 'true' || ariaChecked === 'false') {
+    return ariaChecked === 'true';
+  }
+  const dataState = await locator.getAttribute('data-state').catch(() => null);
+  if (dataState === 'checked' || dataState === 'on' || dataState === 'active') return true;
+  if (dataState === 'unchecked' || dataState === 'off' || dataState === 'inactive') return false;
+  if (typeof locator.isChecked === 'function') {
+    const checked = await locator.isChecked().catch(() => null);
+    if (typeof checked === 'boolean') return checked;
+  }
+  return null;
+}
+
+export async function toggleInstrumental(page, enabled, human = null) {
+  const click = async (loc) => (human ? human.clickLocator(page, loc) : loc.click());
+  const pause = async (min, max) =>
+    human ? human.pause(min, max) : new Promise((r) => setTimeout(r, Math.round((min + max) / 2)));
+  const expected = Boolean(enabled);
+
   const toggle = page
     .locator(
       'button[aria-label="Toggle instrumental mode"], button[role="switch"][aria-label*="instrumental" i], button[role="switch"][aria-label*="enstrümantal" i], button:has-text("Instrumental"), button:has-text("Enstrümantal")'
     )
     .first();
-  if (await toggle.isVisible().catch(() => false)) {
-    const pressed = (await toggle.getAttribute('aria-pressed')) === 'true';
-    const checked = (await toggle.getAttribute('aria-checked')) === 'true';
-    const current = pressed || checked;
-    if (current !== Boolean(enabled)) {
-      await human.clickLocator(page, toggle).catch(() => {});
-      await human.pause(180, 350);
+
+  if (!(await toggle.isVisible().catch(() => false))) {
+    throw createUiSettingError(
+      `Enstrümantal mod kontrolü bulunamadı (istenen: ${expected}).`,
+      { setting: 'instrumental', expected }
+    );
+  }
+
+  const current = await readMusicToggleState(toggle);
+  if (current !== expected) {
+    try {
+      await click(toggle);
+    } catch (cause) {
+      throw createUiSettingError(
+        `Enstrümantal mod kontrolü tıklanamadı: ${cause.message}`,
+        { setting: 'instrumental', expected, cause }
+      );
     }
+    await pause(180, 350);
+  }
+
+  const verified = await readMusicToggleState(toggle);
+  if (verified !== expected) {
+    throw createUiSettingError(
+      `Enstrümantal mod durumu doğrulanamadı (beklenen: ${expected}, durum: ${verified}).`,
+      { setting: 'instrumental', expected, actual: verified }
+    );
   }
 }
 
-async function selectMusicModel(page, model, human) {
+export async function selectMusicModel(page, model, human = null) {
+  const click = async (loc) => (human ? human.clickLocator(page, loc) : loc.click());
+  const pause = async (min, max) =>
+    human ? human.pause(min, max) : new Promise((r) => setTimeout(r, Math.round((min + max) / 2)));
+
   const dropdown = page
     .locator('button[aria-label*="Model" i], button:has-text("Lyria")')
     .first();
-  if (!(await dropdown.isVisible().catch(() => false))) return;
-  const cur = (await dropdown.innerText().catch(() => '')).toLowerCase();
-  if (model.uiLabels.some((l) => cur.includes(l.toLowerCase()))) return;
-  await human.clickLocator(page, dropdown).catch(() => {});
-  await human.pause(220, 420);
+  if (!(await dropdown.isVisible().catch(() => false))) {
+    throw createUiSettingError(
+      `Müzik model seçici dropdown bulunamadı (beklenen: ${model?.displayName || model?.id}).`,
+      { setting: 'model', expected: model?.displayName || model?.id }
+    );
+  }
+
+  const matchesModel = (txt) =>
+    model.uiLabels.some((l) => String(txt || '').toLowerCase().includes(l.toLowerCase()));
+
+  const cur = await dropdown.innerText().catch(() => '');
+  if (matchesModel(cur)) return;
+
+  try {
+    await click(dropdown);
+  } catch (cause) {
+    throw createUiSettingError(
+      `Müzik model seçici dropdown açılamadı: ${cause.message}`,
+      { setting: 'model', expected: model?.displayName || model?.id, cause }
+    );
+  }
+  await pause(220, 420);
+
+  let clickedOption = false;
   for (const label of model.uiLabels) {
     const opt = page
       .locator('[role="menuitem"], [role="option"], button')
       .filter({ hasText: new RegExp(label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') })
       .first();
     if (await opt.isVisible().catch(() => false)) {
-      await human.clickLocator(page, opt).catch(() => {});
-      await human.pause(180, 320);
+      try {
+        await click(opt);
+      } catch (cause) {
+        throw createUiSettingError(
+          `Müzik model seçeneği tıklanamadı ("${label}"): ${cause.message}`,
+          { setting: 'model', expected: label, cause }
+        );
+      }
+      await pause(180, 320);
+      clickedOption = true;
       break;
     }
   }
+
+  if (!clickedOption) {
+    throw createUiSettingError(
+      `Müzik model seçeneği bulunamadı: ${model?.displayName || model.uiLabels.join(', ')}.`,
+      { setting: 'model', expected: model.uiLabels }
+    );
+  }
+
+  const updated = await dropdown.innerText().catch(() => '');
+  if (!matchesModel(updated)) {
+    throw createUiSettingError(
+      `Müzik model seçimi doğrulanamadı (beklenen: ${model?.displayName || model.uiLabels.join(' / ')}, görünen: "${updated.trim()}").`,
+      { setting: 'model', expected: model.uiLabels, actual: updated.trim() }
+    );
+  }
 }
 
-async function fillLyricsBox(page, lyrics, customSelectors, human, { clearIfEmpty = false } = {}) {
+export async function fillLyricsBox(
+  page,
+  lyrics,
+  customSelectors = {},
+  human = null,
+  { clearIfEmpty = false, platform } = {}
+) {
   const candidates = [
     customSelectors.lyricsSelector,
     'textarea[aria-label="Lyrics"]',
@@ -524,19 +627,32 @@ async function fillLyricsBox(page, lyrics, customSelectors, human, { clearIfEmpt
     'textarea[placeholder*="söz" i]',
     '[role="textbox"][aria-label*="lyric" i]'
   ].filter(Boolean);
+  const effectivePlatform = platform ?? human?.platform ?? process.platform;
+
   for (const sel of candidates) {
     const loc = page.locator(sel).first();
     if (await loc.isVisible().catch(() => false)) {
       const text = String(lyrics || '').trim();
       if (text) {
-        await human.typeText(page, loc, text);
+        if (human) {
+          await human.typeText(page, loc, text, platform ? { platform } : undefined);
+        } else {
+          await loc.click();
+          await clearInputField(page, loc, { platform: effectivePlatform });
+          await page.keyboard.insertText(text);
+        }
       } else if (clearIfEmpty) {
         const cur = await loc.inputValue().catch(() => '');
         if (cur && cur.trim()) {
-          await human.clickLocator(page, loc);
-          await page.keyboard.press('Control+A').catch(() => {});
-          await page.keyboard.press('Backspace').catch(() => {});
-          await human.pause(120, 240);
+          if (human) {
+            await human.clickLocator(page, loc);
+          } else {
+            await loc.click();
+          }
+          await clearInputField(page, loc, { platform: effectivePlatform });
+          if (human) {
+            await human.pause(120, 240);
+          }
         }
       }
       return;
