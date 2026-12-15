@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -35,6 +35,24 @@ function runGflow(args, { expectFail = false } = {}) {
       stderr: err.stderr || ''
     };
   }
+}
+
+function runGflowAsync(args, { home = tmpHome } = {}) {
+  const env = { ...process.env, GFLOW_HOME: home, NO_COLOR: '1' };
+  return new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      [BIN, ...args],
+      { env, encoding: 'utf8' },
+      (err, stdout, stderr) => {
+        resolve({
+          code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
+          stdout: stdout || '',
+          stderr: stderr || ''
+        });
+      }
+    );
+  });
 }
 
 describe('gflow CLI end-to-end', () => {
@@ -497,6 +515,59 @@ describe('gflow CLI end-to-end', () => {
     );
     assert.equal(gen.ok, true);
     assert.equal(gen.assets[0].model, 'nano-banana-99');
+  });
+
+  it('handles concurrent CLI processes against a shared GFLOW_HOME without SQLITE_BUSY or duplicate IDs', async () => {
+    const sharedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-concurrent-'));
+    try {
+      const workerCount = 10;
+      const imagesPerWorker = 2;
+      const results = await Promise.all(
+        Array.from({ length: workerCount }, (_, idx) =>
+          runGflowAsync(
+            [
+              'image',
+              '-p', `Concurrent generation run ${idx}`,
+              '-n', String(imagesPerWorker),
+              '--mock',
+              '--json'
+            ],
+            { home: sharedHome }
+          )
+        )
+      );
+
+      const jobIds = [];
+      const assetIds = [];
+
+      for (const [idx, res] of results.entries()) {
+        assert.equal(
+          res.code,
+          0,
+          `worker ${idx} failed with code ${res.code}\nSTDOUT: ${res.stdout}\nSTDERR: ${res.stderr}`
+        );
+        assert.doesNotMatch(res.stdout + res.stderr, /SQLITE_BUSY|CATALOG_ERROR/);
+        const data = JSON.parse(res.stdout);
+        assert.equal(data.ok, true);
+        assert.match(data.jobId, /^job_\d{4}$/);
+        jobIds.push(data.jobId);
+        assert.equal(data.assets.length, imagesPerWorker);
+        for (const asset of data.assets) {
+          assert.match(asset.id, /^img_\d{4}$/);
+          assetIds.push(asset.id);
+        }
+      }
+
+      assert.equal(new Set(jobIds).size, workerCount);
+      assert.equal(new Set(assetIds).size, workerCount * imagesPerWorker);
+
+      const statsRes = await runGflowAsync(['stats', '--json'], { home: sharedHome });
+      assert.equal(statsRes.code, 0);
+      const stats = JSON.parse(statsRes.stdout);
+      assert.equal(stats.stats.totalImages, workerCount * imagesPerWorker);
+    } finally {
+      fs.rmSync(sharedHome, { recursive: true, force: true });
+    }
   });
 
   it('estimates credits accurately for music defaults, model-only inference, and rejects invalid CLI flags', () => {
