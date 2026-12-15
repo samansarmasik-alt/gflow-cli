@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -9,6 +10,9 @@ import { Command } from 'commander';
 import { registerAuthCommands } from '../src/commands/auth.js';
 import { EXIT_CODES, printError, printTable } from '../src/output.js';
 import { promisify } from 'node:util';
+import { chromium } from 'playwright-core';
+import { connectToStudioPage, isCdpAlive, launchManagedChrome } from '../src/browser.js';
+import { getPaths, getTypeDefaults, loadConfig, saveConfig, setConfigKey, validateCdpPort, writeJsonAtomic } from '../src/config.js';
 import {
   closeDb,
   createJob,
@@ -21,7 +25,6 @@ import {
   recordAsset,
   searchAssets
 } from '../src/catalog.js';
-import { getTypeDefaults, loadConfig, setConfigKey, writeJsonAtomic } from '../src/config.js';
 import { createHumanizer } from '../src/humanizer.js';
 import { estimateCredits, loadCachedModels, saveCachedModels } from '../src/models.js';
 import { deletePreset, getPreset, savePreset } from '../src/presets.js';
@@ -1216,6 +1219,313 @@ describe('catalog hardening unit tests', () => {
     assert.deepEqual(searchAssets('Save', { limit: -1 }), []);
     assert.ok(searchAssets('Save', { limit: undefined }).length > 0);
     assert.ok(searchAssets('Save', { limit: Number.NaN }).length > 0);
+  });
+});
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function createFakeBrowserBinary(dir, name, jsBody) {
+  const scriptPath = path.join(dir, `${name}.mjs`);
+  fs.writeFileSync(scriptPath, `#!/usr/bin/env node\n${jsBody}\n`, 'utf8');
+  fs.chmodSync(scriptPath, 0o755);
+  if (process.platform === 'win32') {
+    const cmdPath = path.join(dir, `${name}.cmd`);
+    fs.writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`, 'utf8');
+    return cmdPath;
+  }
+  return scriptPath;
+}
+
+describe('session state tracking and strict port validation', () => {
+  let prevGflowHome;
+  let unitHome;
+
+  before(() => {
+    prevGflowHome = process.env.GFLOW_HOME;
+    unitHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-browser-unit-'));
+    process.env.GFLOW_HOME = unitHome;
+  });
+
+  after(() => {
+    if (prevGflowHome === undefined) {
+      delete process.env.GFLOW_HOME;
+    } else {
+      process.env.GFLOW_HOME = prevGflowHome;
+    }
+    fs.rmSync(unitHome, { recursive: true, force: true });
+  });
+
+  it('validates cdpPort strictly across config and browser entry points and removes PowerShell/execFileSync from src/browser.js', async () => {
+    // Static guardrail: zero execFileSync or powershell.exe in src/browser.js
+    const browserSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'browser.js'), 'utf8');
+    assert.equal(browserSrc.includes('execFileSync'), false);
+    assert.equal(browserSrc.includes('powershell.exe'), false);
+
+    // getPaths exposes cdpSessionFile
+    const paths = getPaths();
+    assert.equal(paths.cdpSessionFile, path.join(unitHome, 'cdp-session.json'));
+
+    // validateCdpPort accepts valid integer bounds
+    assert.equal(validateCdpPort(1), 1);
+    assert.equal(validateCdpPort(9222), 9222);
+    assert.equal(validateCdpPort(65535), 65535);
+
+    // validateCdpPort rejects non-integers, out-of-range, and injected strings
+    for (const bad of [0, -1, 65536, 9222.5, Number.NaN, Number.POSITIVE_INFINITY, '9222', '9222; calc.exe', null, undefined, {}]) {
+      assert.throws(() => validateCdpPort(bad), /cdpPort/i);
+    }
+
+    // setConfigKey accepts valid port string and rejects invalid values
+    const updated = setConfigKey('cdpPort', '9223');
+    assert.equal(updated.cdpPort, 9223);
+    for (const bad of ['0', '-5', '70000', '9222.5', '9222; calc.exe', '', true]) {
+      assert.throws(() => setConfigKey('cdpPort', bad), /cdpPort/i);
+    }
+
+    // isCdpAlive and launchManagedChrome reject invalid ports immediately
+    await assert.rejects(() => isCdpAlive('9222; whoami'), /cdpPort/i);
+    await assert.rejects(() => isCdpAlive(0), /cdpPort/i);
+    await assert.rejects(() => launchManagedChrome({ port: '9222; whoami' }), /cdpPort/i);
+    await assert.rejects(() => launchManagedChrome({ port: 70000 }), /cdpPort/i);
+
+    // Corrupt config.json with string-injected cdpPort fails fast in loadConfig and connectToStudioPage
+    fs.writeFileSync(paths.configFile, JSON.stringify({ cdpPort: '9222; whoami' }), 'utf8');
+    assert.throws(() => loadConfig(), /cdpPort/i);
+    await assert.rejects(() => connectToStudioPage({ autoLaunch: false }), /cdpPort/i);
+
+    // CLI also fails fast with malformed cdpPort in config.json
+    const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-bad-port-'));
+    try {
+      fs.writeFileSync(path.join(cliHome, 'config.json'), JSON.stringify({ cdpPort: '9222; calc.exe' }), 'utf8');
+      assert.throws(() => {
+        execFileSync(process.execPath, [BIN, 'config', 'show', '--json'], {
+          env: { ...process.env, GFLOW_HOME: cliHome, NO_COLOR: '1' },
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe']
+        });
+      });
+    } finally {
+      fs.rmSync(cliHome, { recursive: true, force: true });
+    }
+
+    // Restore valid cdpPort via setConfigKey
+    setConfigKey('cdpPort', '9222');
+    assert.equal(loadConfig().cdpPort, 9222);
+  });
+
+  it('tracks session state in cdp-session.json, detects --headless=new via session file, and restarts headed by closing old PID', async () => {
+    const port = await getFreePort();
+    const fakeBrowser = createFakeBrowserBinary(
+      unitHome,
+      'fake-cdp-browser',
+      `
+import http from 'node:http';
+const portArg = process.argv.find((a) => a.startsWith('--remote-debugging-port='));
+const port = Number(portArg.split('=')[1]);
+const server = http.createServer((req, res) => {
+  if (req.url === '/json/version') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      Browser: 'Chrome/130.0.0.0',
+      'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36'
+    }));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+server.listen(port, '127.0.0.1');
+process.on('SIGTERM', () => {
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 100).unref();
+});
+`
+    );
+
+    saveConfig({ cdpPort: port, chromePath: fakeBrowser, headless: true });
+    const { cdpSessionFile } = getPaths();
+    let firstPid = null;
+    let secondPid = null;
+
+    try {
+      // 1) Launch headless browser -> writes cdp-session.json
+      const first = await launchManagedChrome({ port, headless: true });
+      firstPid = first.pid;
+      assert.equal(first.alreadyRunning, false);
+      assert.equal(first.headless, true);
+      assert.ok(isPidAlive(firstPid));
+      assert.ok(fs.existsSync(cdpSessionFile));
+
+      const session1 = JSON.parse(fs.readFileSync(cdpSessionFile, 'utf8'));
+      assert.equal(session1.pid, firstPid);
+      assert.equal(session1.port, port);
+      assert.equal(session1.headless, true);
+      assert.equal(session1.executablePath, fakeBrowser);
+      assert.ok(typeof session1.startedAt === 'string' && session1.startedAt.length > 0);
+
+      // 2) Re-checking headless returns alreadyRunning=true, headless=true even though User-Agent has no HeadlessChrome
+      const reused = await launchManagedChrome({ port, headless: true });
+      assert.equal(reused.alreadyRunning, true);
+      assert.equal(reused.headless, true);
+
+      // 3) Requesting headed (headless: false) closes the headless PID via fallback and launches a new visible process
+      const restarted = await launchManagedChrome({ port, headless: false });
+      secondPid = restarted.pid;
+      assert.equal(restarted.alreadyRunning, false);
+      assert.equal(restarted.headless, false);
+      assert.notEqual(secondPid, firstPid);
+      assert.equal(isPidAlive(firstPid), false);
+      assert.ok(isPidAlive(secondPid));
+
+      const session2 = JSON.parse(fs.readFileSync(cdpSessionFile, 'utf8'));
+      assert.equal(session2.pid, secondPid);
+      assert.equal(session2.port, port);
+      assert.equal(session2.headless, false);
+    } finally {
+      for (const pid of [firstPid, secondPid]) {
+        if (pid && isPidAlive(pid)) {
+          try {
+            process.kill(pid, 'SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      }
+      fs.rmSync(cdpSessionFile, { force: true });
+    }
+  });
+
+  it('terminates hanging browser child process on startup timeout (including SIGKILL escalation) and leaves no session file', async () => {
+    const port = await getFreePort();
+    const pidFile = path.join(unitHome, 'hanging-child.pid');
+    const hangBrowser = createFakeBrowserBinary(
+      unitHome,
+      'hang-cdp-browser',
+      `
+import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), 'utf8');
+process.on('SIGTERM', () => {});
+setInterval(() => {}, 1000);
+`
+    );
+
+    saveConfig({ cdpPort: port, chromePath: hangBrowser, headless: true });
+    const { cdpSessionFile } = getPaths();
+    fs.rmSync(cdpSessionFile, { force: true });
+    fs.rmSync(pidFile, { force: true });
+
+    await assert.rejects(
+      () => launchManagedChrome({ port, headless: true, startupTimeoutMs: 500 }),
+      /yanıt vermedi/i
+    );
+
+    assert.equal(fs.existsSync(cdpSessionFile), false);
+    assert.ok(fs.existsSync(pidFile));
+    const spawnedPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    assert.equal(isPidAlive(spawnedPid), false);
+  });
+
+  it('cleans up CDP connection and newly launched browser when connectOverCDP or page.goto throws in connectToStudioPage', async () => {
+    const port = await getFreePort();
+    const pidFile = path.join(unitHome, 'nav-err-browser.pid');
+    const fakeBrowser = createFakeBrowserBinary(
+      unitHome,
+      'nav-err-browser',
+      `
+import fs from 'node:fs';
+import http from 'node:http';
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), 'utf8');
+const portArg = process.argv.find((a) => a.startsWith('--remote-debugging-port='));
+const port = Number(portArg.split('=')[1]);
+const server = http.createServer((req, res) => {
+  if (req.url === '/json/version') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      Browser: 'Chrome/130.0.0.0',
+      'User-Agent': 'Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36'
+    }));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+server.listen(port, '127.0.0.1');
+process.on('SIGTERM', () => {
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 100).unref();
+});
+`
+    );
+
+    saveConfig({ cdpPort: port, chromePath: fakeBrowser, headless: true, keepBrowserAlive: false });
+    const { cdpSessionFile } = getPaths();
+
+    // Case 1: connectOverCDP throws (fake server has no WS debugger URL)
+    fs.rmSync(pidFile, { force: true });
+    await assert.rejects(() => connectToStudioPage({ studio: 'flow', autoLaunch: true, headless: true }));
+    const pid1 = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    assert.equal(isPidAlive(pid1), false);
+    assert.equal(fs.existsSync(cdpSessionFile), false);
+
+    // Case 2: connectOverCDP succeeds but page.goto throws -> closes Playwright browser and terminates spawned process
+    fs.rmSync(pidFile, { force: true });
+    let browserClosed = false;
+    const origConnectOverCDP = chromium.connectOverCDP;
+    chromium.connectOverCDP = async () => ({
+      contexts: () => [
+        {
+          pages: () => [],
+          newPage: async () => ({
+            url: () => 'about:blank',
+            goto: async () => {
+              throw new Error('Simulated navigation timeout');
+            }
+          })
+        }
+      ],
+      newBrowserCDPSession: async () => ({
+        send: async () => {
+          throw new Error('CDP close unavailable');
+        }
+      }),
+      close: async () => {
+        browserClosed = true;
+      }
+    });
+
+    try {
+      await assert.rejects(
+        () => connectToStudioPage({ studio: 'flow', autoLaunch: true, headless: true }),
+        /Simulated navigation timeout/
+      );
+    } finally {
+      chromium.connectOverCDP = origConnectOverCDP;
+    }
+
+    assert.equal(browserClosed, true);
+    const pid2 = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    assert.equal(isPidAlive(pid2), false);
+    assert.equal(fs.existsSync(cdpSessionFile), false);
   });
 });
 
