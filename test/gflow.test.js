@@ -5,7 +5,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { after, before, describe, it } from 'node:test';
+import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import { registerAuthCommands } from '../src/commands/auth.js';
@@ -95,12 +95,55 @@ function runGflowAsync(args, { home = tmpHome } = {}) {
   });
 }
 
+function seedImages({
+  prompt = 'Cyberpunk Istanbul tram in rain, neon reflections',
+  aspect = '4:3',
+  count = 1,
+  project = 'istanbul',
+  tag = 'neon,rain'
+} = {}) {
+  const res = runGflow([
+    'image',
+    '-p', prompt,
+    '-a', aspect,
+    '-n', String(count),
+    '--project', project,
+    '--tag', tag,
+    '--mock',
+    '--json'
+  ]);
+  const data = JSON.parse(res.stdout);
+  assert.equal(data.ok, true);
+  return data.assets;
+}
+
+function seedVideo({
+  prompt = 'Slow drone shot over Cappadocia balloons',
+  model = 'veo-3.1-lite',
+  aspect = '16:9',
+  project = 'travel'
+} = {}) {
+  const res = runGflow([
+    'video',
+    '-p', prompt,
+    '-m', model,
+    '-a', aspect,
+    '--project', project,
+    '--confirm-credits',
+    '--mock',
+    '--json'
+  ]);
+  const data = JSON.parse(res.stdout);
+  assert.equal(data.ok, true);
+  return data.assets[0];
+}
+
 describe('gflow CLI end-to-end', () => {
-  before(() => {
+  beforeEach(() => {
     tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-test-'));
   });
 
-  after(() => {
+  afterEach(() => {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   });
 
@@ -192,8 +235,10 @@ describe('gflow CLI end-to-end', () => {
   });
 
   it('remixes an existing image ID and tracks parent-child lineage', () => {
+    const [baseImg] = seedImages();
+
     const res = runGflow([
-      'remix', 'img_0001',
+      'remix', baseImg.id,
       '--append-prompt', 'golden hour sunset',
       '-a', '16:9',
       '--use-as-ref',
@@ -202,24 +247,26 @@ describe('gflow CLI end-to-end', () => {
     ]);
     const data = JSON.parse(res.stdout);
     assert.equal(data.ok, true);
-    assert.equal(data.assets[0].id, 'img_0003');
-    assert.equal(data.assets[0].parentId, 'img_0001');
+    assert.equal(data.assets[0].parentId, baseImg.id);
+    assert.notEqual(data.assets[0].id, baseImg.id);
     assert.match(data.assets[0].prompt, /golden hour sunset/);
 
-    const show = JSON.parse(runGflow(['show', 'img_0001', '--json']).stdout);
+    const show = JSON.parse(runGflow(['show', baseImg.id, '--json']).stdout);
     assert.equal(show.children.length, 1);
-    assert.equal(show.children[0].id, 'img_0003');
+    assert.equal(show.children[0].id, data.assets[0].id);
   });
 
   it('animates an image ID into video with credit guard enforced', () => {
+    const [baseImg] = seedImages();
+
     const blocked = runGflow(
-      ['animate', 'img_0001', '-p', 'Gentle rain falling, tram moving forward', '--mock', '--json'],
+      ['animate', baseImg.id, '-p', 'Gentle rain falling, tram moving forward', '--mock', '--json'],
       { expectFail: true }
     );
     assert.equal(blocked.code, 2);
 
     const ok = runGflow([
-      'animate', 'img_0001',
+      'animate', baseImg.id,
       '-p', 'Gentle rain falling, tram moving forward',
       '--confirm-credits',
       '--mock',
@@ -227,21 +274,28 @@ describe('gflow CLI end-to-end', () => {
     ]);
     const data = JSON.parse(ok.stdout);
     assert.equal(data.ok, true);
-    assert.equal(data.assets[0].id, 'vid_0002');
-    assert.equal(data.assets[0].parentId, 'img_0001');
+    assert.match(data.assets[0].id, /^vid_\d+/);
+    assert.equal(data.assets[0].parentId, baseImg.id);
   });
 
   it('searches, tags, lists, exports, computes stats, and deletes assets cleanly', () => {
+    const [img1, img2] = seedImages({ count: 2 });
+    const vid1 = seedVideo();
+
     const search = JSON.parse(runGflow(['search', 'Cappadocia', '--json']).stdout);
     assert.equal(search.count, 1);
-    assert.equal(search.assets[0].id, 'vid_0001');
+    assert.equal(search.assets[0].id, vid1.id);
 
     const tagged = JSON.parse(
-      runGflow(['tag', 'img_0001', '--add', 'hero,v2', '--note', 'Kapak seçimi', '--favorite', '--json']).stdout
+      runGflow(['tag', img1.id, '--add', 'hero,v2', '--note', 'Kapak seçimi', '--favorite', '--json']).stdout
     );
     assert.equal(tagged.asset.favorite, true);
     assert.ok(tagged.asset.tags.includes('hero'));
     assert.equal(tagged.asset.notes, 'Kapak seçimi');
+
+    const listed = JSON.parse(runGflow(['list', '--favorites', '--json']).stdout);
+    assert.equal(listed.count, 1);
+    assert.equal(listed.assets[0].id, img1.id);
 
     const exportDir = path.join(tmpHome, 'exported');
     const exp = JSON.parse(runGflow(['export', '-o', exportDir, '--favorites', '--json']).stdout);
@@ -249,11 +303,11 @@ describe('gflow CLI end-to-end', () => {
     assert.ok(fs.existsSync(exp.manifestPath));
 
     const stats = JSON.parse(runGflow(['stats', '--json']).stdout);
-    assert.equal(stats.stats.totalImages, 3);
-    assert.equal(stats.stats.totalVideos, 2);
-    assert.equal(stats.stats.totalCreditsSpent, 20);
+    assert.equal(stats.stats.totalImages, 2);
+    assert.equal(stats.stats.totalVideos, 1);
+    assert.equal(stats.stats.totalCreditsSpent, 10);
 
-    const del = JSON.parse(runGflow(['delete', 'img_0002', '--delete-file', '--json']).stdout);
+    const del = JSON.parse(runGflow(['delete', img2.id, '--delete-file', '--json']).stdout);
     assert.equal(del.deleted, true);
     assert.equal(del.fileDeleted, true);
   });
@@ -313,7 +367,8 @@ describe('gflow CLI end-to-end', () => {
     const md = runGflow(['schema', '--markdown']).stdout;
     assert.match(md, /# gflow Agent Quick Reference/);
 
-    // Yerel dosya + mevcut img_0001 ID birlikte referans olarak verilebilmeli
+    // Yerel dosya + mevcut katalog ID birlikte referans olarak verilebilmeli
+    const [refImg] = seedImages();
     const localRef = path.join(tmpHome, 'local-ref.png');
     fs.writeFileSync(localRef, Buffer.from('89504e470d0a1a0a', 'hex'));
 
@@ -321,13 +376,13 @@ describe('gflow CLI end-to-end', () => {
       runGflow([
         'image',
         '-p', 'Combine style from both references',
-        '--ref', `${localRef},img_0001`,
+        '--ref', `${localRef},${refImg.id}`,
         '--mock',
         '--json'
       ]).stdout
     );
     assert.equal(gen.ok, true);
-    assert.ok(gen.assets[0].refIds.includes('img_0001'));
+    assert.ok(gen.assets[0].refIds.includes(refImg.id));
   });
 
   it('supports builtin & custom presets, --prompt-file, --dedupe cache, --write-meta, and copy', () => {
@@ -557,6 +612,149 @@ describe('gflow CLI end-to-end', () => {
     );
     assert.equal(gen.ok, true);
     assert.equal(gen.assets[0].model, 'nano-banana-99');
+  });
+
+  it('reports mock balance and credit estimates via gflow credits', () => {
+    const bal = JSON.parse(runGflow(['credits', '--mock', '--json']).stdout);
+    assert.equal(bal.ok, true);
+    assert.equal(bal.balance, 1000);
+    assert.equal(bal.estimate, null);
+
+    const vidEst = JSON.parse(
+      runGflow(['credits', '-t', 'video', '-m', 'veo-3.1-lite', '-q', '1080p', '-n', '2', '--mock', '--json']).stdout
+    );
+    assert.equal(vidEst.ok, true);
+    assert.equal(vidEst.estimate.estimatedTotalCredits, 40);
+    assert.equal(vidEst.estimate.requiresConfirmation, true);
+
+    const imgEst = JSON.parse(
+      runGflow(['credits', '-t', 'image', '-m', 'nano-banana', '-q', '4k', '--mock', '--json']).stdout
+    );
+    assert.equal(imgEst.ok, true);
+    assert.equal(imgEst.estimate.estimatedTotalCredits, 5);
+
+    const bad = runGflow(
+      ['credits', '-t', 'image', '-m', 'nonexistent-model', '--mock', '--json'],
+      { expectFail: true }
+    );
+    assert.equal(bad.code, 1);
+    assert.equal(JSON.parse(bad.stdout).ok, false);
+
+    const text = runGflow(['credits', '-t', 'video', '-m', 'veo-3.1-lite', '--mock']).stdout;
+    assert.match(text, /1000 kredi/);
+    assert.match(text, /--confirm-credits/);
+  });
+
+  it('rejects invalid batch manifests and blocks paid batch runs without --confirm-credits', () => {
+    const missing = runGflow(
+      ['batch', path.join(tmpHome, 'missing.json'), '--mock', '--json'],
+      { expectFail: true }
+    );
+    assert.equal(missing.code, 4);
+
+    const badJsonPath = path.join(tmpHome, 'bad.json');
+    fs.writeFileSync(badJsonPath, '{not valid json', 'utf8');
+    const badJson = runGflow(['batch', badJsonPath, '--mock', '--json'], { expectFail: true });
+    assert.equal(badJson.code, 1);
+
+    const emptyPath = path.join(tmpHome, 'empty.json');
+    fs.writeFileSync(emptyPath, JSON.stringify({ jobs: [] }), 'utf8');
+    const emptyRes = runGflow(['batch', emptyPath, '--mock', '--json'], { expectFail: true });
+    assert.equal(emptyRes.code, 1);
+
+    const invalidRowPath = path.join(tmpHome, 'invalid-row.json');
+    fs.writeFileSync(
+      invalidRowPath,
+      JSON.stringify({ jobs: [{ key: 'bad-row', prompt: 'Hello', model: 'does-not-exist' }] }),
+      'utf8'
+    );
+    const invalidRow = runGflow(['batch', invalidRowPath, '--mock', '--json'], { expectFail: true });
+    assert.equal(invalidRow.code, 1);
+    assert.match(invalidRow.stdout, /bad-row/);
+
+    const paidManifest = path.join(tmpHome, 'paid-batch.json');
+    fs.writeFileSync(
+      paidManifest,
+      JSON.stringify({
+        jobs: [{ key: 'clip-1', type: 'video', model: 'veo-3.1-lite', prompt: 'Ocean waves at sunrise' }]
+      }),
+      'utf8'
+    );
+
+    const dryText = runGflow(['batch', paidManifest, '--dry-run', '--mock']).stdout;
+    assert.match(dryText, /Batch Dry-Run/);
+    assert.match(dryText, /--confirm-credits/);
+
+    const blockedJson = runGflow(['batch', paidManifest, '--mock', '--json'], { expectFail: true });
+    assert.equal(blockedJson.code, 2);
+    const blockedData = JSON.parse(blockedJson.stdout);
+    assert.equal(blockedData.code, 'CONFIRMATION_REQUIRED');
+    assert.equal(blockedData.totalEstimatedCredits, 10);
+
+    const blockedText = runGflow(['batch', paidManifest, '--mock'], { expectFail: true });
+    assert.equal(blockedText.code, 2);
+    assert.match(blockedText.stderr, /--confirm-credits/);
+  });
+
+  it('lists catalog assets and returns NOT_FOUND for missing asset IDs', () => {
+    const [img] = seedImages({ project: 'showcase', tag: 'cover' });
+
+    const listJson = JSON.parse(runGflow(['list', '--type', 'image', '--project', 'showcase', '--json']).stdout);
+    assert.equal(listJson.ok, true);
+    assert.equal(listJson.count, 1);
+    assert.equal(listJson.assets[0].id, img.id);
+
+    const listText = runGflow(['list']).stdout;
+    assert.match(listText, new RegExp(img.id));
+
+    const showMissingJson = runGflow(['show', 'img_9999', '--json'], { expectFail: true });
+    assert.equal(showMissingJson.code, 4);
+    assert.equal(JSON.parse(showMissingJson.stdout).ok, false);
+
+    const showMissingText = runGflow(['show', 'img_9999'], { expectFail: true });
+    assert.equal(showMissingText.code, 4);
+    assert.match(showMissingText.stderr, /img_9999/);
+
+    const tagMissing = runGflow(['tag', 'img_9999', '--add', 'test', '--json'], { expectFail: true });
+    assert.equal(tagMissing.code, 4);
+
+    const delMissing = runGflow(['delete', 'img_9999', '--json'], { expectFail: true });
+    assert.equal(delMissing.code, 4);
+  });
+
+  it('checks mock auth status across studios and clears chrome profile on auth logout', () => {
+    const flowStatus = JSON.parse(runGflow(['auth', 'status', '--mock', '--json']).stdout);
+    assert.equal(flowStatus.ok, true);
+    assert.equal(flowStatus.authenticated, true);
+    assert.equal(flowStatus.credits, 1000);
+
+    const musicStatus = JSON.parse(runGflow(['auth', 'status', '--studio', 'music', '--mock', '--json']).stdout);
+    assert.equal(musicStatus.ok, true);
+    assert.equal(musicStatus.authenticated, true);
+
+    const allStatus = JSON.parse(runGflow(['auth', 'status', '--studio', 'all', '--mock', '--json']).stdout);
+    assert.equal(allStatus.ok, true);
+    assert.equal(allStatus.authenticated, true);
+    assert.equal(allStatus.music.authenticated, true);
+
+    const flowText = runGflow(['auth', 'status', '--mock']).stdout;
+    assert.match(flowText, /Oturum aktif/);
+
+    const musicText = runGflow(['auth', 'status', '--studio', 'music', '--mock']).stdout;
+    assert.match(musicText, /Music Studio oturumu aktif/);
+
+    const profileDir = path.join(tmpHome, 'chrome-profile');
+    const cookieFile = path.join(profileDir, 'Cookies');
+    fs.mkdirSync(profileDir, { recursive: true });
+    fs.writeFileSync(cookieFile, 'mock-cookie', 'utf8');
+
+    const logoutJson = JSON.parse(runGflow(['auth', 'logout', '--json']).stdout);
+    assert.equal(logoutJson.ok, true);
+    assert.equal(logoutJson.clearedProfile, profileDir);
+    assert.equal(fs.existsSync(cookieFile), false);
+
+    const logoutText = runGflow(['auth', 'logout']).stdout;
+    assert.match(logoutText, /Oturum profili temizlendi/);
   });
 
   it('matches full generation options, count, deleted rows beyond 5, local refs, and batch in --dedupe', () => {
@@ -844,9 +1042,13 @@ describe('gflow CLI end-to-end', () => {
       if (prevHome === undefined) delete process.env.GFLOW_HOME;
       else process.env.GFLOW_HOME = prevHome;
     }
+
   });
 
   it('respects --limit 0 and negative limits and escapes LIKE wildcards via CLI', () => {
+    seedImages();
+    seedVideo();
+
     const listZero = JSON.parse(runGflow(['list', '--limit', '0', '--json']).stdout);
     assert.equal(listZero.ok, true);
     assert.equal(listZero.count, 0);
@@ -911,10 +1113,11 @@ describe('gflow CLI end-to-end', () => {
     }
 
     // 2) Filesystem failure on `copy <id> <dest> --json`: parent path is an existing regular file
+    const [img] = seedImages();
     const blockingFile = path.join(tmpHome, 'not-a-directory');
     fs.writeFileSync(blockingFile, 'blocker', 'utf8');
     const copyRes = runGflow(
-      ['copy', 'img_0001', path.join(blockingFile, 'out.png'), '--json'],
+      ['copy', img.id, path.join(blockingFile, 'out.png'), '--json'],
       { expectFail: true }
     );
     assert.equal(copyRes.code, EXIT_CODES.ERROR);
@@ -1282,6 +1485,7 @@ describe('gflow CLI end-to-end', () => {
     const vidShow = JSON.parse(runGflow(['show', vidAssetId, '--json']).stdout);
     assert.equal(imgShow.asset.seed, 'seed-1234');
     assert.equal(vidShow.asset.audio, false);
+
   });
 
   it('handles concurrent CLI processes against a shared GFLOW_HOME without SQLITE_BUSY or duplicate IDs', async () => {
