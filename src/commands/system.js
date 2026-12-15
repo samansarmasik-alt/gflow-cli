@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { findBrowserExecutable, isCdpAlive } from '../browser.js';
 import { getStats } from '../catalog.js';
-import { getPaths, loadConfig, setConfigKey } from '../config.js';
+import { getPaths, getTypeDefaults, loadConfig, setConfigKey } from '../config.js';
 import { calibrateFlowUi, getSessionStatus, scrapeLiveModels } from '../flow-driver.js';
 import { calibrateMusicUi } from '../music-driver.js';
 import {
@@ -10,6 +10,7 @@ import {
   IMAGE_QUALITIES,
   listModels,
   MUSIC_QUALITIES,
+  resolveModel,
   VIDEO_ASPECT_RATIOS,
   VIDEO_QUALITIES
 } from '../models.js';
@@ -60,29 +61,39 @@ export function registerSystemCommands(program) {
   program
     .command('credits')
     .description('Kredi bakiyesini kontrol eder veya belirli bir işlemin kredi maliyetini hesaplar')
-    .option('-t, --type <type>', 'Maliyet hesabı için tür (image | video)')
+    .option('-t, --type <type>', 'Maliyet hesabı için tür (image | video | music)')
     .option('-m, --model <model>', 'Model ID')
     .option('-q, --quality <quality>', 'Kalite / çözünürlük')
     .option('-n, --count <number>', 'Adet', '1')
-    .option('-d, --duration <seconds>', 'Video süresi (sn)', '5')
+    .option('-d, --duration <seconds>', 'Video / müzik süresi (sn)')
     .option('--mock', 'Mock modunda çalıştır')
     .option('--json', 'JSON çıktı ver')
     .action(async (opts) => {
       let estimate = null;
       if (opts.type || opts.model) {
         const cfg = loadConfig();
-        const type = opts.type || 'video';
-        const modelId =
-          opts.model || (type === 'video' ? cfg.defaultVideoModel : cfg.defaultImageModel);
-        const quality =
-          opts.quality || (type === 'video' ? cfg.defaultVideoQuality : cfg.defaultImageQuality);
+        const explicitType = opts.type ? String(opts.type).trim().toLowerCase() : null;
+        if (explicitType && !['image', 'video', 'music'].includes(explicitType)) {
+          return printError(
+            `Geçersiz tür: "${opts.type}". Desteklenenler: image, video, music`,
+            { json: opts.json }
+          );
+        }
+        const inferredModel = !explicitType && opts.model ? resolveModel(opts.model) : null;
+        const type = explicitType || inferredModel?.type || null;
+        const defaults = type
+          ? getTypeDefaults(type, cfg)
+          : { model: null, quality: undefined, duration: undefined };
+        const modelId = opts.model || defaults.model;
+        const quality = opts.quality || defaults.quality;
+        const duration = opts.duration !== undefined ? opts.duration : defaults.duration;
         try {
           estimate = estimateCredits({
             type,
             modelId,
             quality,
-            count: Number(opts.count) || 1,
-            duration: Number(opts.duration) || 5
+            count: opts.count,
+            duration
           });
         } catch (err) {
           return printError(err.message, { json: opts.json });
@@ -232,8 +243,13 @@ export function registerSystemCommands(program) {
         profileExists: fs.existsSync(paths.profileDir)
       };
 
+      const healthy = report.chromeFound && report.catalogOk;
+      if (!healthy) {
+        process.exitCode = EXIT_CODES.ERROR;
+      }
+
       if (opts.json) {
-        return printJson({ ok: report.chromeFound && report.catalogOk, report });
+        return printJson({ ok: healthy, report });
       }
 
       const mark = (ok) => (ok ? c('green', '✓') : c('red', '✗'));

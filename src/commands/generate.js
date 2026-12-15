@@ -9,7 +9,7 @@ import {
   recordAsset,
   resolveFileOrAssetId
 } from '../catalog.js';
-import { ensureDirs, loadConfig, parseDurationMs } from '../config.js';
+import { ensureDirs, getTypeDefaults, loadConfig, parseDurationMs } from '../config.js';
 import { getSessionStatus, isMockMode, runGeneration } from '../flow-driver.js';
 import { runMusicGeneration } from '../music-driver.js';
 import {
@@ -68,13 +68,8 @@ export async function executeGeneration(type, rawOpts, { silent = false } = {}) 
     return { ok: false, code: 'ERROR', error: msg };
   }
 
-  const rawModel =
-    opts.model ||
-    (type === 'video'
-      ? cfg.defaultVideoModel
-      : type === 'music'
-        ? cfg.defaultMusicModel
-        : cfg.defaultImageModel);
+  const typeDefaults = getTypeDefaults(type, cfg);
+  const rawModel = opts.model || typeDefaults.model;
   const model = resolveModel(rawModel, type);
   if (!model) {
     const msg = `Geçersiz ${type} modeli: "${rawModel}". Mevcut modeller için \`gflow models\` çalıştırın.`;
@@ -89,15 +84,7 @@ export async function executeGeneration(type, rawOpts, { silent = false } = {}) 
       opts.aspect || (type === 'video' ? cfg.defaultVideoAspect : cfg.defaultImageAspect),
       type
     );
-    quality = normalizeQuality(
-      opts.quality ||
-        (type === 'video'
-          ? cfg.defaultVideoQuality
-          : type === 'music'
-            ? cfg.defaultMusicQuality
-            : cfg.defaultImageQuality),
-      type
-    );
+    quality = normalizeQuality(opts.quality || typeDefaults.quality, type);
   } catch (err) {
     const msg = err.message;
     if (!silent) printError(msg, { json: opts.json });
@@ -112,11 +99,9 @@ export async function executeGeneration(type, rawOpts, { silent = false } = {}) 
   }
 
   const duration =
-    type === 'video'
-      ? Number(opts.duration ?? cfg.defaultVideoDuration)
-      : type === 'music'
-        ? Number(opts.duration ?? cfg.defaultMusicDuration)
-        : null;
+    type === 'video' || type === 'music'
+      ? Number(opts.duration ?? typeDefaults.duration)
+      : null;
   if (type === 'video' && (!Number.isFinite(duration) || duration < 1 || duration > 15)) {
     const msg = 'Video süresi (--duration) 1 ile 15 saniye arasında olmalıdır.';
     if (!silent) printError(msg, { json: opts.json });

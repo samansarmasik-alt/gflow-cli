@@ -369,8 +369,8 @@ export function listAssets({
     where.push('favorite = 1');
   }
   if (tag) {
-    where.push('tags LIKE ?');
-    params.push(`%"${String(tag).toLowerCase()}"%`);
+    where.push("tags LIKE ? ESCAPE '\\'");
+    params.push(`%${escapeLike(JSON.stringify(String(tag).trim().toLowerCase()))}%`);
   }
 
   const sql = `
@@ -379,15 +379,15 @@ export function listAssets({
     ORDER BY created_at DESC, id DESC
     LIMIT ? OFFSET ?
   `;
-  params.push(Number(limit) || 20, Number(offset) || 0);
+  params.push(normalizeLimit(limit, 20), normalizeOffset(offset, 0));
   return db.prepare(sql).all(...params).map(hydrateAsset);
 }
 
 export function searchAssets(query, { type = null, limit = 25 } = {}) {
   const db = getDb();
-  const q = `%${String(query).trim()}%`;
+  const q = `%${escapeLike(String(query).trim())}%`;
   const where = [
-    '(id LIKE ? OR prompt LIKE ? OR negative_prompt LIKE ? OR notes LIKE ? OR tags LIKE ? OR project LIKE ? OR model LIKE ?)'
+    "(id LIKE ? ESCAPE '\\' OR prompt LIKE ? ESCAPE '\\' OR negative_prompt LIKE ? ESCAPE '\\' OR notes LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\' OR project LIKE ? ESCAPE '\\' OR model LIKE ? ESCAPE '\\')"
   ];
   const params = [q, q, q, q, q, q, q];
 
@@ -395,7 +395,7 @@ export function searchAssets(query, { type = null, limit = 25 } = {}) {
     where.push('type = ?');
     params.push(type);
   }
-  params.push(Number(limit) || 25);
+  params.push(normalizeLimit(limit, 25));
 
   const sql = `
     SELECT * FROM assets
@@ -431,13 +431,18 @@ export function deleteAsset(id, { deleteFile = false } = {}) {
   const existing = getAsset(id);
   if (!existing) return null;
 
+  db.prepare('DELETE FROM assets WHERE id = ?').run(id);
+
   let fileDeleted = false;
-  if (deleteFile && existing.filePath && fs.existsSync(existing.filePath)) {
-    fs.unlinkSync(existing.filePath);
-    fileDeleted = true;
+  if (deleteFile && existing.filePath) {
+    try {
+      fs.unlinkSync(existing.filePath);
+      fileDeleted = true;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
   }
 
-  db.prepare('DELETE FROM assets WHERE id = ?').run(id);
   return { deleted: true, id, fileDeleted, filePath: existing.filePath };
 }
 
@@ -514,9 +519,25 @@ export function exportAssets({ outDir, project = null, type = null, tag = null, 
   fs.mkdirSync(targetDir, { recursive: true });
 
   const exported = [];
+  const usedNames = new Set();
   for (const a of assets) {
     if (!a.fileExists) continue;
-    const destName = path.basename(a.filePath);
+    const rawName = path.basename(a.filePath);
+    const ext = path.extname(rawName);
+    const stem = ext ? rawName.slice(0, -ext.length) : rawName;
+    const isTaken = (name) => usedNames.has(name.toLowerCase()) || fs.existsSync(path.join(targetDir, name));
+
+    let destName = rawName;
+    if (isTaken(destName)) {
+      destName = `${stem}_${a.id}${ext}`;
+      let suffix = 2;
+      while (isTaken(destName)) {
+        destName = `${stem}_${a.id}_${suffix}${ext}`;
+        suffix += 1;
+      }
+    }
+
+    usedNames.add(destName.toLowerCase());
     const destPath = path.join(targetDir, destName);
     fs.copyFileSync(a.filePath, destPath);
     exported.push({ ...a, exportedPath: destPath });
@@ -582,15 +603,26 @@ export function pruneExpiredAssets({
   }
 
   const deleted = [];
+  const failed = [];
   if (!dryRun) {
     for (const a of candidates) {
       try {
-        fs.unlinkSync(a.filePath);
         db.prepare('DELETE FROM assets WHERE id = ?').run(a.id);
-        deleted.push({ id: a.id, filePath: a.filePath, fileSize: a.fileSize });
-      } catch {
-        // Dosya kilitliyse atla
+      } catch (err) {
+        failed.push({ id: a.id, filePath: a.filePath, stage: 'db', error: err?.message || String(err) });
+        continue;
       }
+
+      try {
+        fs.unlinkSync(a.filePath);
+      } catch (err) {
+        if (err?.code !== 'ENOENT') {
+          failed.push({ id: a.id, filePath: a.filePath, stage: 'file', error: err?.message || String(err) });
+          continue;
+        }
+      }
+
+      deleted.push({ id: a.id, filePath: a.filePath, fileSize: a.fileSize });
     }
   }
 
@@ -599,10 +631,32 @@ export function pruneExpiredAssets({
     matchedCount: candidates.length,
     deletedCount: dryRun ? 0 : deleted.length,
     skippedMovedCount: skippedMoved.length,
+    failedCount: dryRun ? 0 : failed.length,
     candidates: candidates.map((a) => ({ id: a.id, filePath: a.filePath, createdAt: a.createdAt, expiresAt: a.expiresAt })),
     deleted,
-    skippedMoved
+    skippedMoved,
+    failed
   };
+}
+
+function escapeLike(value) {
+  return String(value).replace(/[\\%_]/g, '\\$&');
+}
+
+function normalizeLimit(value, defaultValue) {
+  if (value === undefined || value === null) return defaultValue;
+  if (typeof value === 'string' && value.trim() === '') return defaultValue;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return defaultValue;
+  return Math.max(0, Math.trunc(num));
+}
+
+function normalizeOffset(value, defaultValue = 0) {
+  if (value === undefined || value === null) return defaultValue;
+  if (typeof value === 'string' && value.trim() === '') return defaultValue;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return defaultValue;
+  return Math.max(0, Math.trunc(num));
 }
 
 function normalizeTags(input) {
