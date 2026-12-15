@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { connectToFlowPage, launchManagedChrome } from './browser.js';
 import { ensureDirs, loadConfig } from './config.js';
-import { createHumanizer } from './humanizer.js';
+import { clearInputField, createHumanizer } from './humanizer.js';
 import { createMediaCaptureController } from './media-capture.js';
 import { resolveModel, saveCachedModels, slugifyModelName } from './models.js';
 
@@ -133,6 +133,36 @@ export async function dismissModals(page) {
   return dismissed;
 }
 
+function createUiSettingError(message, details = {}) {
+  const err = new Error(message);
+  err.code = 'UI_SETTING_FAILED';
+  err.details = details;
+  return err;
+}
+
+async function readToggleState(locator) {
+  const ariaChecked = await locator.getAttribute('aria-checked').catch(() => null);
+  if (ariaChecked === 'true' || ariaChecked === 'false') {
+    return ariaChecked === 'true';
+  }
+  const ariaPressed = await locator.getAttribute('aria-pressed').catch(() => null);
+  if (ariaPressed === 'true' || ariaPressed === 'false') {
+    return ariaPressed === 'true';
+  }
+  const ariaSelected = await locator.getAttribute('aria-selected').catch(() => null);
+  if (ariaSelected === 'true' || ariaSelected === 'false') {
+    return ariaSelected === 'true';
+  }
+  const dataState = await locator.getAttribute('data-state').catch(() => null);
+  if (dataState === 'checked' || dataState === 'on' || dataState === 'active') return true;
+  if (dataState === 'unchecked' || dataState === 'off' || dataState === 'inactive') return false;
+  if (typeof locator.isChecked === 'function') {
+    const checked = await locator.isChecked().catch(() => null);
+    if (typeof checked === 'boolean') return checked;
+  }
+  return null;
+}
+
 /**
  * Flow Ajanı (Agent Mode) durumunu ayarlar.
  * Varsayılan: enabled = false (Ajan modu KAPALI, doğrudan üretim).
@@ -140,12 +170,20 @@ export async function dismissModals(page) {
  */
 export async function setAgentMode(page, enabled = false, human = null) {
   const click = async (loc) => (human ? human.clickLocator(page, loc) : loc.click());
+  const expected = Boolean(enabled);
 
   // 1) Ajan modu kapalı isteniyorsa ve sağda ajan paneli açıksa kapat
-  if (!enabled) {
+  if (!expected) {
     const closeRight = page.locator('button:has-text("right_panel_close")').first();
     if (await closeRight.isVisible().catch(() => false)) {
-      await click(closeRight).catch(() => {});
+      try {
+        await click(closeRight);
+      } catch (cause) {
+        throw createUiSettingError(
+          `Ajan sağ paneli kapatılamadı: ${cause.message}`,
+          { setting: 'agentMode', expected, cause }
+        );
+      }
       if (human) await human.pause(240, 480);
       else await new Promise((r) => setTimeout(r, 450));
     }
@@ -159,19 +197,28 @@ export async function setAgentMode(page, enabled = false, human = null) {
     .first();
 
   if (await agentBtn.isVisible().catch(() => false)) {
-    const pressed = (await agentBtn.getAttribute('aria-pressed')) === 'true';
-    if (pressed !== Boolean(enabled)) {
-      await click(agentBtn).catch(() => {});
+    const rawBefore = await agentBtn.getAttribute('aria-pressed');
+    const pressed = rawBefore === 'true';
+    if (pressed !== expected) {
+      try {
+        await click(agentBtn);
+      } catch (cause) {
+        throw createUiSettingError(
+          `Ajan modu toggle butonu tıklanamadı: ${cause.message}`,
+          { setting: 'agentMode', expected, cause }
+        );
+      }
       if (human) await human.pause(260, 520);
       else await new Promise((r) => setTimeout(r, 500));
     }
+    const rawAfter = await agentBtn.getAttribute('aria-pressed');
     return {
       found: true,
-      agentMode: (await agentBtn.getAttribute('aria-pressed')) === 'true'
+      agentMode: rawAfter === 'true' ? true : rawAfter === 'false' ? false : null
     };
   }
 
-  return { found: false, agentMode: Boolean(enabled) };
+  return { found: false, agentMode: false };
 }
 
 async function inspectSessionOnPage(page) {
@@ -433,7 +480,8 @@ export async function runGeneration(spec) {
   const cfg = loadConfig();
   const model = resolveModel(modelId, type);
   const customSelectors = loadCustomSelectors();
-  const conn = await connectToFlowPage({ autoLaunch: true, targetUrl: cfg.flowUrl, headless });
+  const connect = spec.connect || connectToFlowPage;
+  const conn = await connect({ autoLaunch: true, targetUrl: cfg.flowUrl, headless });
 
   try {
     const session = await waitForSessionSettled(conn.page, 12_000, cfg.autoDismissModals);
@@ -465,7 +513,13 @@ export async function runGeneration(spec) {
 
     // Agent Mode varsayılan KAPALI; sadece --agent-mode ile açılır
     onProgress(`Ajan modu ${agentMode ? 'açılıyor' : 'kapatılıyor'}...`);
-    await setAgentMode(conn.page, Boolean(agentMode), human);
+    const agentResult = await setAgentMode(conn.page, Boolean(agentMode), human);
+    if (!agentResult.found || agentResult.agentMode !== Boolean(agentMode)) {
+      throw createUiSettingError(
+        `Ajan modu doğrulanamadı (istenen: ${Boolean(agentMode)}, bulunan: ${agentResult.found}, durum: ${agentResult.agentMode}).`,
+        { setting: 'agentMode', expected: Boolean(agentMode), ...agentResult }
+      );
+    }
 
     onProgress(`Ayarlar uygulanıyor (${type} / ${model?.displayName || modelId} / ${aspectRatio} / x${count})...`);
     await applySettingsOnPage(
@@ -788,10 +842,42 @@ async function ensureWorkspaceOpen(page, human = null) {
   }
 }
 
-async function applySettingsOnPage(page, { type, model, aspectRatio, count, quality }, human = null) {
+export async function applySettingsOnPage(
+  page,
+  { type, model, aspectRatio, count, quality, duration, audio },
+  human = null
+) {
   const click = async (loc) => (human ? human.clickLocator(page, loc) : loc.click());
   const wait = async (min, max) =>
     human ? human.pause(min, max) : new Promise((r) => setTimeout(r, Math.round((min + max) / 2)));
+
+  const selectAndVerifyRadio = async (locator, settingName, expectedDesc) => {
+    if (!(await locator.isVisible().catch(() => false))) {
+      throw createUiSettingError(
+        `Ayar kontrolü bulunamadı (${settingName}: ${expectedDesc}).`,
+        { setting: settingName, expected: expectedDesc }
+      );
+    }
+    const currentState = await readToggleState(locator);
+    if (currentState !== true) {
+      try {
+        await click(locator);
+      } catch (cause) {
+        throw createUiSettingError(
+          `Ayar kontrolü tıklanamadı (${settingName}: ${expectedDesc}): ${cause.message}`,
+          { setting: settingName, expected: expectedDesc, cause }
+        );
+      }
+      await wait(150, 300);
+    }
+    const verifiedState = await readToggleState(locator);
+    if (verifiedState !== true) {
+      throw createUiSettingError(
+        `Ayar durumu doğrulanamadı (${settingName}: ${expectedDesc}, durum: ${verifiedState}).`,
+        { setting: settingName, expected: expectedDesc, actual: verifiedState }
+      );
+    }
+  };
 
   // "Ayarlar tetikleyicisi" / "Settings trigger" butonunu aç
   const trigger = page
@@ -801,92 +887,181 @@ async function applySettingsOnPage(page, { type, model, aspectRatio, count, qual
     .first();
 
   if (!(await trigger.isVisible().catch(() => false))) {
-    return;
+    throw createUiSettingError(
+      'Google Flow ayarlar menüsü tetikleyicisi bulunamadı; üretim iptal edildi.',
+      { setting: 'settingsTrigger' }
+    );
   }
 
-  await click(trigger).catch(() => {});
+  try {
+    await click(trigger);
+  } catch (cause) {
+    throw createUiSettingError(
+      `Google Flow ayarlar menüsü açılamadı: ${cause.message}`,
+      { setting: 'settingsTrigger', cause }
+    );
+  }
   await wait(280, 520);
 
-  // 1) Tür seçimi: Resim / Image veya Video
-  const typeRx = type === 'image' ? /resim|image/i : /video/i;
-  const typeRadio = page.locator('button[role="radio"]').filter({ hasText: typeRx }).first();
-  if (await typeRadio.isVisible().catch(() => false)) {
-    await click(typeRadio).catch(() => {});
-    await wait(160, 320);
-  }
-
-  // 2) En-boy oranı (16:9, 4:3, 1:1, 3:4, 9:16)
-  if (aspectRatio) {
-    const ratioRadio = page
-      .locator('button[role="radio"]')
-      .filter({ hasText: new RegExp(`\\b${escapeRegex(aspectRatio)}\\b`) })
-      .first();
-    if (await ratioRadio.isVisible().catch(() => false)) {
-      await click(ratioRadio).catch(() => {});
-      await wait(150, 300);
+  try {
+    // 1) Tür seçimi: Resim / Image veya Video
+    if (type) {
+      const typeRx = type === 'image' ? /resim|image/i : /video/i;
+      const typeRadio = page.locator('button[role="radio"]').filter({ hasText: typeRx }).first();
+      await selectAndVerifyRadio(typeRadio, 'type', type);
     }
-  }
 
-  // 3) Kalite (Düşük / Orta / Yüksek veya Low / Medium / High)
-  if (quality) {
-    const qMap = {
-      low: /düşük|low/i,
-      standard: /orta|medium|standard/i,
-      medium: /orta|medium/i,
-      high: /yüksek|high/i,
-      '1k': /düşük|orta|1k/i,
-      '2k': /orta|yüksek|2k/i,
-      '4k': /yüksek|4k/i
-    };
-    const qRx = qMap[quality] || new RegExp(escapeRegex(quality), 'i');
-    const qRadio = page.locator('button[role="radio"]').filter({ hasText: qRx }).first();
-    if (await qRadio.isVisible().catch(() => false)) {
-      await click(qRadio).catch(() => {});
-      await wait(150, 300);
+    // 2) En-boy oranı (16:9, 4:3, 1:1, 3:4, 9:16)
+    if (aspectRatio) {
+      const ratioRadio = page
+        .locator('button[role="radio"]')
+        .filter({ hasText: new RegExp(`\\b${escapeRegex(aspectRatio)}\\b`) })
+        .first();
+      await selectAndVerifyRadio(ratioRadio, 'aspectRatio', aspectRatio);
     }
-  }
 
-  // 4) Adet (x1, x2, x3, x4)
-  if (count && count >= 1 && count <= 4) {
-    const countRadio = page
-      .locator('button[role="radio"]')
-      .filter({ hasText: new RegExp(`^x${count}$`, 'i') })
-      .first();
-    if (await countRadio.isVisible().catch(() => false)) {
-      await click(countRadio).catch(() => {});
-      await wait(150, 280);
+    // 3) Kalite (Düşük / Orta / Yüksek veya Low / Medium / High veya 360p/720p/1080p/4k)
+    if (quality) {
+      const qMap = {
+        low: /düşük|low/i,
+        standard: /orta|medium|standard/i,
+        medium: /orta|medium/i,
+        high: /yüksek|high/i,
+        '1k': /düşük|orta|1k/i,
+        '2k': /orta|yüksek|2k/i,
+        '4k': /yüksek|4k/i
+      };
+      const qRx = qMap[quality] || new RegExp(escapeRegex(quality), 'i');
+      const qRadio = page.locator('button[role="radio"]').filter({ hasText: qRx }).first();
+      await selectAndVerifyRadio(qRadio, 'quality', quality);
     }
-  }
 
-  // 5) Model seçimi (gerekirse Model ailesi dropdown'ını aç)
-  if (model?.uiLabels?.length) {
-    const modelDropdown = page
-      .locator('button[aria-label*="Model ailesi" i], button[aria-label*="Select model" i]')
-      .first();
-    if (await modelDropdown.isVisible().catch(() => false)) {
-      const currentTxt = (await modelDropdown.innerText().catch(() => '')).toLowerCase();
-      const alreadySelected = model.uiLabels.some((lbl) => currentTxt.includes(lbl.toLowerCase()));
-      if (!alreadySelected) {
-        await click(modelDropdown).catch(() => {});
+    // 4) Adet (x1, x2, x3, x4)
+    if (count && count >= 1 && count <= 4) {
+      const countRadio = page
+        .locator('button[role="radio"]')
+        .filter({ hasText: new RegExp(`^x${count}$`, 'i') })
+        .first();
+      await selectAndVerifyRadio(countRadio, 'count', `x${count}`);
+    }
+
+    // 5) Video süresi ve ses ayarları (yalnızca video türünde)
+    if (type === 'video' && duration !== undefined && duration !== null) {
+      const durStr = escapeRegex(String(duration));
+      const durRx = new RegExp(`(?:^|\\b)${durStr}\\s*(?:s|sn|sec|secs|seconds?|saniye)(?:\\b|$)`, 'i');
+      const durRadio = page
+        .locator('button[role="radio"], [role="radio"], button[aria-pressed]')
+        .filter({ hasText: durRx })
+        .first();
+      await selectAndVerifyRadio(durRadio, 'duration', `${duration}s`);
+    }
+
+    if (type === 'video' && audio !== undefined && audio !== null) {
+      const expectedAudio = Boolean(audio);
+      const audioToggle = page
+        .locator(
+          'button[role="switch"][aria-label*="audio" i], button[role="switch"][aria-label*="ses" i], button[aria-label*="audio" i], button[aria-label*="ses" i], button[role="switch"]:has-text("Audio"), button[role="switch"]:has-text("Ses"), button[aria-pressed]:has-text("Audio"), button[aria-pressed]:has-text("Ses")'
+        )
+        .first();
+
+      if (!(await audioToggle.isVisible().catch(() => false))) {
+        throw createUiSettingError(
+          `Video ses kontrolü bulunamadı (audio=${expectedAudio}).`,
+          { setting: 'audio', expected: expectedAudio }
+        );
+      }
+
+      const currentAudio = await readToggleState(audioToggle);
+      if (currentAudio !== expectedAudio) {
+        try {
+          await click(audioToggle);
+        } catch (cause) {
+          throw createUiSettingError(
+            `Video ses kontrolü tıklanamadı (audio=${expectedAudio}): ${cause.message}`,
+            { setting: 'audio', expected: expectedAudio, cause }
+          );
+        }
+        await wait(150, 300);
+      }
+
+      const verifiedAudio = await readToggleState(audioToggle);
+      if (verifiedAudio !== expectedAudio) {
+        throw createUiSettingError(
+          `Video ses ayarı doğrulanamadı (beklenen: ${expectedAudio}, durum: ${verifiedAudio}).`,
+          { setting: 'audio', expected: expectedAudio, actual: verifiedAudio }
+        );
+      }
+    }
+
+    // 6) Model seçimi (gerekirse Model ailesi dropdown'ını aç)
+    if (model?.uiLabels?.length) {
+      const modelDropdown = page
+        .locator('button[aria-label*="Model ailesi" i], button[aria-label*="Select model" i]')
+        .first();
+      if (!(await modelDropdown.isVisible().catch(() => false))) {
+        throw createUiSettingError(
+          `Model seçici dropdown bulunamadı (beklenen: ${model.displayName || model.id}).`,
+          { setting: 'model', expected: model.displayName || model.id }
+        );
+      }
+
+      const matchesModel = (txt) =>
+        model.uiLabels.some((lbl) => String(txt || '').toLowerCase().includes(lbl.toLowerCase()));
+
+      const currentTxt = await modelDropdown.innerText().catch(() => '');
+      if (!matchesModel(currentTxt)) {
+        try {
+          await click(modelDropdown);
+        } catch (cause) {
+          throw createUiSettingError(
+            `Model seçici dropdown açılamadı: ${cause.message}`,
+            { setting: 'model', expected: model.displayName || model.id, cause }
+          );
+        }
         await wait(220, 420);
+
+        let clickedOption = false;
         for (const label of model.uiLabels) {
           const item = page
             .locator('[role="menuitem"], [role="option"], button')
             .filter({ hasText: new RegExp(escapeRegex(label), 'i') })
             .first();
           if (await item.isVisible().catch(() => false)) {
-            await click(item).catch(() => {});
+            try {
+              await click(item);
+            } catch (cause) {
+              throw createUiSettingError(
+                `Model seçeneği tıklanamadı ("${label}"): ${cause.message}`,
+                { setting: 'model', expected: label, cause }
+              );
+            }
             await wait(180, 340);
+            clickedOption = true;
             break;
           }
         }
+
+        if (!clickedOption) {
+          throw createUiSettingError(
+            `Model seçeneği bulunamadı: ${model.displayName || model.uiLabels.join(', ')}.`,
+            { setting: 'model', expected: model.uiLabels }
+          );
+        }
+
+        const updatedTxt = await modelDropdown.innerText().catch(() => '');
+        if (!matchesModel(updatedTxt)) {
+          throw createUiSettingError(
+            `Model seçimi doğrulanamadı (beklenen: ${model.displayName || model.uiLabels.join(' / ')}, görünen: "${updatedTxt.trim()}").`,
+            { setting: 'model', expected: model.uiLabels, actual: updatedTxt.trim() }
+          );
+        }
       }
     }
+  } finally {
+    // Ayar popover'ını kapat
+    await page.keyboard.press('Escape').catch(() => {});
+    await wait(180, 340);
   }
-
-  // Ayar popover'ını kapat
-  await page.keyboard.press('Escape').catch(() => {});
-  await wait(180, 340);
 }
 
 async function uploadReferenceFiles(page, files, human = null) {
@@ -1127,7 +1302,7 @@ async function closeOpenOverlays(page) {
   }
 }
 
-async function fillPromptBox(page, text, customSelectors = {}, human = null) {
+export async function fillPromptBox(page, text, customSelectors = {}, human = null, opts = {}) {
   const candidates = [
     customSelectors.promptSelector,
     'div[role="textbox"][aria-label*="oluşturmak" i]',
@@ -1143,11 +1318,10 @@ async function fillPromptBox(page, text, customSelectors = {}, human = null) {
     const loc = page.locator(sel).first();
     if (await loc.isVisible().catch(() => false)) {
       if (human) {
-        await human.typeText(page, loc, text);
+        await human.typeText(page, loc, text, opts.platform ? { platform: opts.platform } : undefined);
       } else {
         await loc.click();
-        await page.keyboard.press('Control+A').catch(() => {});
-        await page.keyboard.press('Backspace').catch(() => {});
+        await clearInputField(page, loc, { platform: opts.platform ?? process.platform });
         await page.keyboard.insertText(text);
         await new Promise((r) => setTimeout(r, 250));
       }

@@ -36,6 +36,15 @@ export const DEFAULT_CONFIG = {
   outputDir: null // defaults to <home>/outputs
 };
 
+export function validateCdpPort(port) {
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(
+      `Geçersiz cdpPort değeri: ${JSON.stringify(port)}. 1 ile 65535 arasında bir tam sayı olmalıdır.`
+    );
+  }
+  return port;
+}
+
 export function getTypeDefaults(type, cfg = DEFAULT_CONFIG) {
   if (type === 'video') {
     return {
@@ -74,6 +83,7 @@ export function getPaths() {
   return {
     home,
     configFile: path.join(home, 'config.json'),
+    cdpSessionFile: path.join(home, 'cdp-session.json'),
     dbFile: path.join(home, 'catalog.sqlite'),
     profileDir: path.join(home, 'chrome-profile'),
     selectorsFile: path.join(home, 'selectors.json'),
@@ -133,13 +143,16 @@ function readRawConfig(home) {
 export function loadConfig() {
   const p = ensureDirs();
   const saved = readRawConfig(p.home);
-  return { ...DEFAULT_CONFIG, ...saved };
+  const cfg = { ...DEFAULT_CONFIG, ...saved };
+  cfg.cdpPort = validateCdpPort(cfg.cdpPort);
+  return cfg;
 }
 
 export function saveConfig(patch) {
   const p = ensureDirs();
-  const current = loadConfig();
-  const next = { ...current, ...patch };
+  const saved = readRawConfig(p.home);
+  const next = { ...DEFAULT_CONFIG, ...saved, ...patch };
+  next.cdpPort = validateCdpPort(next.cdpPort);
   writeJsonAtomic(p.configFile, next);
   return next;
 }
@@ -188,7 +201,13 @@ export function setConfigKey(key, rawValue) {
   }
   let value = rawValue;
   const def = DEFAULT_CONFIG[key];
-  if (typeof def === 'number') {
+  if (key === 'cdpPort') {
+    const parsed =
+      typeof rawValue === 'string' && /^\d+$/.test(rawValue.trim())
+        ? Number(rawValue.trim())
+        : rawValue;
+    value = validateCdpPort(parsed);
+  } else if (typeof def === 'number') {
     if (typeof rawValue === 'string') {
       const trimmed = rawValue.trim();
       if (!trimmed) throw new Error(`"${key}" pozitif bir sayı olmalıdır.`);
@@ -200,9 +219,6 @@ export function setConfigKey(key, rawValue) {
     }
     if (!Number.isFinite(value) || value <= 0) {
       throw new Error(`"${key}" sıfırdan büyük geçerli bir sayı olmalıdır.`);
-    }
-    if (key === 'cdpPort' && (!Number.isInteger(value) || value < 1 || value > 65535)) {
-      throw new Error(`"cdpPort" 1 ile 65535 arasında bir tam sayı olmalıdır.`);
     }
   } else if (typeof def === 'boolean') {
     if (typeof rawValue === 'boolean') {
