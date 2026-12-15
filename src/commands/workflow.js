@@ -17,20 +17,24 @@ export function registerWorkflowCommands(program) {
     .description('Tüm yerleşik ve özel presetleri listeler')
     .option('--json', 'JSON çıktı ver')
     .action((opts) => {
-      const items = listPresets();
-      if (opts.json) return printJson({ ok: true, count: items.length, presets: items });
-      printTable(
-        ['Ad', 'Kaynak', 'Model', 'Oran', 'Kalite', 'Adet', 'Stil Eki'],
-        items.map((p) => [
-          c('cyan', p.name),
-          p.builtin ? 'yerleşik' : c('green', 'özel'),
-          p.model || '-',
-          p.aspect || '-',
-          p.quality || '-',
-          p.count ?? '-',
-          truncate(p.promptSuffix || p.promptPrefix || '-', 42)
-        ])
-      );
+      try {
+        const items = listPresets();
+        if (opts.json) return printJson({ ok: true, count: items.length, presets: items });
+        printTable(
+          ['Ad', 'Kaynak', 'Model', 'Oran', 'Kalite', 'Adet', 'Stil Eki'],
+          items.map((p) => [
+            c('cyan', p.name),
+            p.builtin ? 'yerleşik' : c('green', 'özel'),
+            p.model || '-',
+            p.aspect || '-',
+            p.quality || '-',
+            p.count ?? '-',
+            truncate(p.promptSuffix || p.promptPrefix || '-', 42)
+          ])
+        );
+      } catch (err) {
+        printError(err.message, { json: opts.json });
+      }
     });
 
   preset
@@ -38,18 +42,22 @@ export function registerWorkflowCommands(program) {
     .description('Bir presetin tüm ayrıntılarını gösterir')
     .option('--json', 'JSON çıktı ver')
     .action((name, opts) => {
-      const p = getPreset(name);
-      if (!p) {
-        return printError(`Preset bulunamadı: "${name}"`, {
-          json: opts.json,
-          exitCode: EXIT_CODES.NOT_FOUND
-        });
-      }
-      if (opts.json) return printJson({ ok: true, preset: p });
-      process.stdout.write(`${c('bold', p.name)} (${p.builtin ? 'yerleşik' : 'özel'})\n`);
-      for (const [k, v] of Object.entries(p)) {
-        if (k === 'name' || k === 'builtin' || v === null || v === undefined) continue;
-        process.stdout.write(`  ${c('cyan', k.padEnd(14))}: ${Array.isArray(v) ? v.join(', ') : v}\n`);
+      try {
+        const p = getPreset(name);
+        if (!p) {
+          return printError(`Preset bulunamadı: "${name}"`, {
+            json: opts.json,
+            exitCode: EXIT_CODES.NOT_FOUND
+          });
+        }
+        if (opts.json) return printJson({ ok: true, preset: p });
+        process.stdout.write(`${c('bold', p.name)} (${p.builtin ? 'yerleşik' : 'özel'})\n`);
+        for (const [k, v] of Object.entries(p)) {
+          if (k === 'name' || k === 'builtin' || v === null || v === undefined) continue;
+          process.stdout.write(`  ${c('cyan', k.padEnd(14))}: ${Array.isArray(v) ? v.join(', ') : v}\n`);
+        }
+      } catch (err) {
+        printError(err.message, { json: opts.json });
       }
     });
 

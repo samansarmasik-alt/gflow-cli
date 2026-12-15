@@ -1,5 +1,7 @@
 import fs from 'node:fs';
-import { ensureDirs } from './config.js';
+import { ensureDirs, writeJsonAtomic } from './config.js';
+
+const RESERVED_PRESET_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export const BUILTIN_PRESETS = {
   'youtube-thumb': {
@@ -141,24 +143,28 @@ export const BUILTIN_PRESETS = {
 function loadUserPresets() {
   const { presetsFile } = ensureDirs();
   if (!fs.existsSync(presetsFile)) return {};
+  let parsed;
   try {
-    return JSON.parse(fs.readFileSync(presetsFile, 'utf8'));
-  } catch {
-    return {};
+    parsed = JSON.parse(fs.readFileSync(presetsFile, 'utf8'));
+  } catch (err) {
+    throw new Error(`Preset dosyası okunamadı (${presetsFile}): ${err.message}`);
   }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Preset dosyası geçersiz (${presetsFile}): kök değer bir JSON nesnesi olmalıdır.`);
+  }
+  return parsed;
 }
 
 function saveUserPresets(map) {
   const { presetsFile } = ensureDirs();
-  const tmp = `${presetsFile}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(map, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmp, presetsFile);
+  writeJsonAtomic(presetsFile, map);
 }
 
 export function listPresets() {
   const user = loadUserPresets();
   const merged = { ...BUILTIN_PRESETS };
   for (const [k, v] of Object.entries(user)) {
+    if (RESERVED_PRESET_KEYS.has(k)) continue;
     merged[k] = { ...v, name: k, builtin: false };
   }
   return Object.values(merged);
@@ -168,8 +174,8 @@ export function getPreset(name) {
   if (!name) return null;
   const key = String(name).trim().toLowerCase();
   const user = loadUserPresets();
-  if (user[key]) return { ...user[key], name: key, builtin: false };
-  if (BUILTIN_PRESETS[key]) return { ...BUILTIN_PRESETS[key] };
+  if (Object.hasOwn(user, key)) return { ...user[key], name: key, builtin: false };
+  if (Object.hasOwn(BUILTIN_PRESETS, key)) return { ...BUILTIN_PRESETS[key] };
   return null;
 }
 
@@ -178,7 +184,7 @@ export function savePreset(name, spec) {
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9-_]/g, '-');
-  if (!key) throw new Error('Geçersiz preset adı.');
+  if (!key || RESERVED_PRESET_KEYS.has(key)) throw new Error('Geçersiz preset adı.');
 
   const user = loadUserPresets();
   const entry = {
@@ -207,8 +213,8 @@ export function savePreset(name, spec) {
 export function deletePreset(name) {
   const key = String(name || '').trim().toLowerCase();
   const user = loadUserPresets();
-  if (!user[key]) {
-    if (BUILTIN_PRESETS[key]) {
+  if (!Object.hasOwn(user, key)) {
+    if (Object.hasOwn(BUILTIN_PRESETS, key)) {
       throw new Error(`"${key}" yerleşik bir presettir, silinemez (üzerine kaydederek özelleştirebilirsiniz).`);
     }
     return false;

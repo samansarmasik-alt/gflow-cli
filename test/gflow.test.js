@@ -6,16 +6,37 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { closeDb, findDuplicateAsset } from '../src/catalog.js';
+import { Command } from 'commander';
+import { registerAuthCommands } from '../src/commands/auth.js';
+import { EXIT_CODES, printError, printTable } from '../src/output.js';
+import { promisify } from 'node:util';
+import {
+  closeDb,
+  createJob,
+  deleteAsset,
+  exportAssets,
+  findDuplicateAsset,
+  getAsset,
+  getDb,
+  listAssets,
+  pruneExpiredAssets,
+  recordAsset,
+  searchAssets
+} from '../src/catalog.js';
+import { getTypeDefaults, loadConfig, setConfigKey, writeJsonAtomic } from '../src/config.js';
 import { createHumanizer } from '../src/humanizer.js';
+import { estimateCredits, loadCachedModels, saveCachedModels } from '../src/models.js';
+import { deletePreset, getPreset, savePreset } from '../src/presets.js';
+
+const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(__dirname, '..', 'bin', 'gflow.js');
 
 let tmpHome;
 
-function runGflow(args, { expectFail = false } = {}) {
-  const env = { ...process.env, GFLOW_HOME: tmpHome, NO_COLOR: '1' };
+function runGflow(args, { expectFail = false, home = tmpHome } = {}) {
+  const env = { ...process.env, GFLOW_HOME: home, NO_COLOR: '1' };
   try {
     const stdout = execFileSync(process.execPath, [BIN, ...args], {
       env,
@@ -77,10 +98,12 @@ describe('gflow CLI end-to-end', () => {
   });
 
   it('runs doctor and detects Node + SQLite catalog', () => {
-    const res = runGflow(['doctor', '--json']);
+    const res = runGflow(['doctor', '--json'], { expectFail: true });
     const data = JSON.parse(res.stdout);
     assert.equal(data.report.catalogOk, true);
     assert.ok(data.report.nodeVersion.startsWith('v'));
+    assert.equal(data.ok, data.report.chromeFound && data.report.catalogOk);
+    assert.equal(res.code, data.ok ? 0 : EXIT_CODES.ERROR);
   });
 
   it('generates 2 free 4:3 images with unique sequential IDs and saves metadata', () => {
@@ -804,6 +827,250 @@ describe('gflow CLI end-to-end', () => {
     }
   });
 
+  it('respects --limit 0 and negative limits and escapes LIKE wildcards via CLI', () => {
+    const listZero = JSON.parse(runGflow(['list', '--limit', '0', '--json']).stdout);
+    assert.equal(listZero.ok, true);
+    assert.equal(listZero.count, 0);
+    assert.deepEqual(listZero.assets, []);
+
+    const listNeg = JSON.parse(runGflow(['list', '--limit=-1', '--json']).stdout);
+    assert.equal(listNeg.ok, true);
+    assert.equal(listNeg.count, 0);
+    assert.deepEqual(listNeg.assets, []);
+
+    const searchZero = JSON.parse(runGflow(['search', 'Cappadocia', '--limit', '0', '--json']).stdout);
+    assert.equal(searchZero.ok, true);
+    assert.equal(searchZero.count, 0);
+    assert.deepEqual(searchZero.assets, []);
+
+    const searchNeg = JSON.parse(runGflow(['search', 'Cappadocia', '--limit=-1', '--json']).stdout);
+    assert.equal(searchNeg.ok, true);
+    assert.equal(searchNeg.count, 0);
+    assert.deepEqual(searchNeg.assets, []);
+
+    // Literal '%' and '_' must not match unrelated assets
+    const wildcardTag = JSON.parse(runGflow(['list', '--tag', '%', '--json']).stdout);
+    assert.equal(wildcardTag.count, 0);
+
+    const wildcardSearch = JSON.parse(runGflow(['search', '%', '--json']).stdout);
+    assert.equal(wildcardSearch.count, 0);
+  });
+
+  it('derives NOT_FOUND JSON error codes and exit code 4 for missing catalog and preset items', () => {
+    const cases = [
+      ['show', 'nonexistent', '--json'],
+      ['tag', 'nonexistent', '--json'],
+      ['delete', 'nonexistent', '--json'],
+      ['copy', 'nonexistent', path.join(tmpHome, 'missing-out.png'), '--json'],
+      ['preset', 'show', 'nonexistent', '--json']
+    ];
+
+    for (const args of cases) {
+      const res = runGflow(args, { expectFail: true });
+      assert.equal(res.code, EXIT_CODES.NOT_FOUND, `Expected exit code 4 for: ${args.join(' ')}`);
+      const data = JSON.parse(res.stdout);
+      assert.equal(data.ok, false);
+      assert.equal(data.code, 'NOT_FOUND');
+      assert.equal(typeof data.error, 'string');
+      assert.ok(data.error.length > 0);
+    }
+  });
+
+  it('catches uncaught catalog and copy errors at top level and emits JSON envelope with exit code 1', () => {
+    // 1) SQLite failure on `list --json`: catalog.sqlite is a directory
+    const badHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-bad-db-'));
+    try {
+      fs.mkdirSync(path.join(badHome, 'catalog.sqlite'));
+      const listRes = runGflow(['list', '--json'], { expectFail: true, home: badHome });
+      assert.equal(listRes.code, EXIT_CODES.ERROR);
+      const listData = JSON.parse(listRes.stdout);
+      assert.equal(listData.ok, false);
+      assert.equal(listData.code, 'ERROR');
+      assert.equal(typeof listData.error, 'string');
+    } finally {
+      fs.rmSync(badHome, { recursive: true, force: true });
+    }
+
+    // 2) Filesystem failure on `copy <id> <dest> --json`: parent path is an existing regular file
+    const blockingFile = path.join(tmpHome, 'not-a-directory');
+    fs.writeFileSync(blockingFile, 'blocker', 'utf8');
+    const copyRes = runGflow(
+      ['copy', 'img_0001', path.join(blockingFile, 'out.png'), '--json'],
+      { expectFail: true }
+    );
+    assert.equal(copyRes.code, EXIT_CODES.ERROR);
+    const copyData = JSON.parse(copyRes.stdout);
+    assert.equal(copyData.ok, false);
+    assert.equal(copyData.code, 'ERROR');
+    assert.equal(typeof copyData.error, 'string');
+  });
+
+  it('returns non-zero exit code from doctor in JSON and text modes when catalog is unhealthy', () => {
+    const unhealthyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-doctor-bad-'));
+    try {
+      fs.mkdirSync(path.join(unhealthyHome, 'catalog.sqlite'));
+
+      const jsonRes = runGflow(['doctor', '--json'], { expectFail: true, home: unhealthyHome });
+      assert.equal(jsonRes.code, EXIT_CODES.ERROR);
+      const data = JSON.parse(jsonRes.stdout);
+      assert.equal(data.ok, false);
+      assert.equal(data.report.catalogOk, false);
+
+      const textRes = runGflow(['doctor'], { expectFail: true, home: unhealthyHome });
+      assert.equal(textRes.code, EXIT_CODES.ERROR);
+      assert.match(textRes.stdout, /gflow Doctor/);
+    } finally {
+      fs.rmSync(unhealthyHome, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces combined readiness and AUTH_REQUIRED exit code for auth status --studio all', async () => {
+    // 1) Mock mode: both Flow and Music Studio authenticated -> ok: true, exit code 0
+    const bothOk = runGflow(['auth', 'status', '--studio', 'all', '--mock', '--json']);
+    assert.equal(bothOk.code, 0);
+    const bothOkData = JSON.parse(bothOk.stdout);
+    assert.equal(bothOkData.ok, true);
+    assert.equal(bothOkData.music.authenticated, true);
+
+    // 2) Flow authenticated, Music Studio unauthenticated -> ok: false, exitCode 3
+    const prevExitCode = process.exitCode;
+    const origStdoutWrite = process.stdout.write;
+    const captureStatus = async ({ musicResult, args }) => {
+      let stdout = '';
+      process.exitCode = undefined;
+      process.stdout.write = (chunk) => {
+        stdout += String(chunk);
+        return true;
+      };
+      try {
+        const program = new Command();
+        registerAuthCommands(program, {
+          getSessionStatus: async () => ({
+            authenticated: true,
+            email: 'user@example.com',
+            credits: 500,
+            url: 'https://flow.google.com'
+          }),
+          getMusicSessionStatus: musicResult
+        });
+        await program.parseAsync(['node', 'gflow', ...args]);
+        return { stdout, exitCode: process.exitCode };
+      } finally {
+        process.stdout.write = origStdoutWrite;
+        process.exitCode = prevExitCode;
+      }
+    };
+
+    const jsonFail = await captureStatus({
+      musicResult: async () => ({
+        authenticated: false,
+        email: null,
+        credits: null,
+        url: 'https://www.flowmusic.app',
+        studio: 'music'
+      }),
+      args: ['auth', 'status', '--studio', 'all', '--json']
+    });
+    assert.equal(jsonFail.exitCode, EXIT_CODES.AUTH_REQUIRED);
+    const jsonFailData = JSON.parse(jsonFail.stdout);
+    assert.equal(jsonFailData.ok, false);
+    assert.equal(jsonFailData.authenticated, true);
+    assert.equal(jsonFailData.music.authenticated, false);
+
+    const jsonThrow = await captureStatus({
+      musicResult: async () => {
+        throw new Error('music studio unreachable');
+      },
+      args: ['auth', 'status', '--studio', 'all', '--json']
+    });
+    assert.equal(jsonThrow.exitCode, EXIT_CODES.AUTH_REQUIRED);
+    assert.equal(JSON.parse(jsonThrow.stdout).ok, false);
+
+    const textFail = await captureStatus({
+      musicResult: async () => ({
+        authenticated: false,
+        email: null,
+        credits: null,
+        url: 'https://www.flowmusic.app',
+        studio: 'music'
+      }),
+      args: ['auth', 'status', '--studio', 'all']
+    });
+    assert.equal(textFail.exitCode, EXIT_CODES.AUTH_REQUIRED);
+    assert.match(textFail.stdout, /Music\s*:\s*kapalı/);
+  });
+
+  it('preserves explicit printError codes, checks stderr.isTTY for ANSI colors, and formats wide printTable rows safely', () => {
+    const prevExitCode = process.exitCode;
+    const prevNoColor = process.env.NO_COLOR;
+    const origStdoutWrite = process.stdout.write;
+    const origStderrWrite = process.stderr.write;
+    const origStdoutDesc = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+    const origStderrDesc = Object.getOwnPropertyDescriptor(process.stderr, 'isTTY');
+
+    try {
+      // 1) Explicit code preserved, omitted code derived from exitCode
+      let out = '';
+      process.stdout.write = (chunk) => {
+        out += String(chunk);
+        return true;
+      };
+      printError('catalog write failed', { json: true, code: 'CATALOG_ERROR' });
+      assert.equal(JSON.parse(out).code, 'CATALOG_ERROR');
+      assert.equal(process.exitCode, EXIT_CODES.ERROR);
+
+      out = '';
+      printError('browser crashed', { json: true, exitCode: EXIT_CODES.BROWSER_ERROR });
+      assert.equal(JSON.parse(out).code, 'BROWSER_ERROR');
+      assert.equal(process.exitCode, EXIT_CODES.BROWSER_ERROR);
+
+      // 2) stderr.isTTY controls ANSI styling in printError (not stdout.isTTY)
+      delete process.env.NO_COLOR;
+      let errOut = '';
+      process.stderr.write = (chunk) => {
+        errOut += String(chunk);
+        return true;
+      };
+
+      Object.defineProperty(process.stdout, 'isTTY', { value: false, configurable: true });
+      Object.defineProperty(process.stderr, 'isTTY', { value: true, configurable: true });
+      printError('styled stderr error', { details: { hint: 'try again' } });
+      assert.match(errOut, /\x1B\[/);
+
+      errOut = '';
+      Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+      Object.defineProperty(process.stderr, 'isTTY', { value: false, configurable: true });
+      printError('plain stderr error', { details: { hint: 'try again' } });
+      assert.doesNotMatch(errOut, /\x1B\[/);
+
+      // 3) printTable handles rows wider than headers without throwing RangeError
+      out = '';
+      process.env.NO_COLOR = '1';
+      assert.doesNotThrow(() => {
+        printTable(
+          ['ID', 'Name'],
+          [
+            ['img_0001', 'Alpha', 'extra-cell-1', 'extra-cell-2'],
+            ['img_0002', 'Beta']
+          ]
+        );
+      });
+      assert.match(out, /img_0001/);
+      assert.match(out, /extra-cell-1/);
+      assert.match(out, /extra-cell-2/);
+    } finally {
+      process.stdout.write = origStdoutWrite;
+      process.stderr.write = origStderrWrite;
+      process.exitCode = prevExitCode;
+      if (prevNoColor === undefined) delete process.env.NO_COLOR;
+      else process.env.NO_COLOR = prevNoColor;
+      if (origStdoutDesc) Object.defineProperty(process.stdout, 'isTTY', origStdoutDesc);
+      else delete process.stdout.isTTY;
+      if (origStderrDesc) Object.defineProperty(process.stderr, 'isTTY', origStderrDesc);
+      else delete process.stderr.isTTY;
+    }
+  });
+
   it('handles concurrent CLI processes against a shared GFLOW_HOME without SQLITE_BUSY or duplicate IDs', async () => {
     const sharedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-concurrent-'));
     try {
@@ -855,5 +1122,609 @@ describe('gflow CLI end-to-end', () => {
     } finally {
       fs.rmSync(sharedHome, { recursive: true, force: true });
     }
+  });
+
+  it('estimates credits accurately for music defaults, model-only inference, and rejects invalid CLI flags', () => {
+    // 1) gflow credits -t music --json
+    const musicDef = JSON.parse(runGflow(['credits', '-t', 'music', '--mock', '--json']).stdout);
+    assert.equal(musicDef.ok, true);
+    assert.equal(musicDef.estimate.model, 'lyria-3.5');
+    assert.equal(musicDef.estimate.type, 'music');
+    assert.equal(musicDef.estimate.quality, 'standard');
+    assert.equal(musicDef.estimate.duration, 60);
+    assert.equal(musicDef.estimate.estimatedTotalCredits, 0);
+    assert.equal(musicDef.estimate.isFree, true);
+    assert.equal(musicDef.estimate.requiresConfirmation, false);
+
+    // 2) gflow credits -m lyria-3-pro --json (model-only music type inference)
+    const musicPro = JSON.parse(runGflow(['credits', '-m', 'lyria-3-pro', '--mock', '--json']).stdout);
+    assert.equal(musicPro.ok, true);
+    assert.equal(musicPro.estimate.model, 'lyria-3-pro');
+    assert.equal(musicPro.estimate.type, 'music');
+    assert.equal(musicPro.estimate.duration, 60);
+    assert.equal(musicPro.estimate.estimatedTotalCredits, 5);
+    assert.equal(musicPro.estimate.isFree, false);
+    assert.equal(musicPro.estimate.requiresConfirmation, true);
+
+    // 3) gflow credits -m nano-banana-pro -q 4k --json (model-only image type inference)
+    const img4k = JSON.parse(
+      runGflow(['credits', '-m', 'nano-banana-pro', '-q', '4k', '--mock', '--json']).stdout
+    );
+    assert.equal(img4k.ok, true);
+    assert.equal(img4k.estimate.model, 'nano-banana-pro');
+    assert.equal(img4k.estimate.type, 'image');
+    assert.equal(img4k.estimate.quality, '4k');
+    assert.equal(img4k.estimate.duration, null);
+    assert.equal(img4k.estimate.estimatedTotalCredits, 5);
+    assert.equal(img4k.estimate.isFree, false);
+    assert.equal(img4k.estimate.requiresConfirmation, true);
+
+    // 4) Invalid CLI inputs return structured JSON errors
+    for (const badArgs of [
+      ['credits', '-t', 'video', '-d', '-10', '--mock', '--json'],
+      ['credits', '-t', 'video', '-d', '0', '--mock', '--json'],
+      ['credits', '-t', 'video', '-d', 'Infinity', '--mock', '--json'],
+      ['credits', '-t', 'music', '-d', '3', '--mock', '--json'],
+      ['credits', '-t', 'video', '-n', '1.5', '--mock', '--json'],
+      ['credits', '-t', 'video', '-n', '0', '--mock', '--json']
+    ]) {
+      const res = runGflow(badArgs, { expectFail: true });
+      assert.equal(res.code, 1);
+      const errJson = JSON.parse(res.stdout);
+      assert.equal(errJson.ok, false);
+      assert.equal(errJson.code, 'ERROR');
+      assert.ok(errJson.error.length > 0);
+    }
+
+    // 5) Unknown model without --type formats cleanly without "undefined"
+    const unknownRes = runGflow(['credits', '-m', 'nonexistent-model', '--mock', '--json'], {
+      expectFail: true
+    });
+    assert.equal(unknownRes.code, 1);
+    const unknownJson = JSON.parse(unknownRes.stdout);
+    assert.equal(unknownJson.ok, false);
+    assert.doesNotMatch(unknownJson.error, /undefined/i);
+  });
+});
+
+describe('estimateCredits & getTypeDefaults unit tests', () => {
+  it('resolves model type for untyped 4K images and computes exact credits', () => {
+    const est = estimateCredits({ modelId: 'nano-banana-pro', quality: '4k', count: 2 });
+    assert.equal(est.model, 'nano-banana-pro');
+    assert.equal(est.type, 'image');
+    assert.equal(est.quality, '4k');
+    assert.equal(est.count, 2);
+    assert.equal(est.duration, null);
+    assert.equal(est.creditsPerItem, 5);
+    assert.equal(est.estimatedTotalCredits, 10);
+    assert.equal(est.isFree, false);
+    assert.equal(est.requiresConfirmation, true);
+  });
+
+  it('uses type-specific default durations when omitted or null', () => {
+    const musicDefault = estimateCredits({ modelId: 'lyria-3.5' });
+    assert.equal(musicDefault.type, 'music');
+    assert.equal(musicDefault.duration, 60);
+    assert.equal(musicDefault.estimatedTotalCredits, 0);
+    assert.equal(musicDefault.requiresConfirmation, false);
+
+    const musicNullDuration = estimateCredits({ modelId: 'lyria-3-pro', duration: null });
+    assert.equal(musicNullDuration.type, 'music');
+    assert.equal(musicNullDuration.duration, 60);
+    assert.equal(musicNullDuration.estimatedTotalCredits, 5);
+    assert.equal(musicNullDuration.requiresConfirmation, true);
+
+    const videoDefault = estimateCredits({ modelId: 'omni-flash-1.2', duration: null });
+    assert.equal(videoDefault.type, 'video');
+    assert.equal(videoDefault.duration, 5);
+    assert.equal(videoDefault.creditsPerItem, 15);
+    assert.equal(videoDefault.estimatedTotalCredits, 15);
+    assert.equal(videoDefault.requiresConfirmation, true);
+  });
+
+  it('throws clean errors for unknown models, invalid durations, and invalid counts', () => {
+    assert.throws(
+      () => estimateCredits({ modelId: 'does-not-exist' }),
+      (err) => err instanceof Error && !/undefined/i.test(err.message)
+    );
+
+    for (const badDuration of [-10, 0, Infinity, -Infinity, NaN, 16]) {
+      assert.throws(
+        () => estimateCredits({ modelId: 'omni-flash-1.2', duration: badDuration }),
+        /Video süresi/
+      );
+    }
+
+    for (const badMusicDuration of [-10, 0, 4, 301, Infinity, NaN]) {
+      assert.throws(
+        () => estimateCredits({ modelId: 'lyria-3.5', duration: badMusicDuration }),
+        /Müzik süresi/
+      );
+    }
+
+    for (const badCount of [1.5, 0, -1, 5, Infinity, NaN, null]) {
+      assert.throws(
+        () => estimateCredits({ modelId: 'nano-banana-pro', quality: '4k', count: badCount }),
+        /Adet/
+      );
+    }
+  });
+
+  it('returns shared defaults per media type via getTypeDefaults', () => {
+    assert.deepEqual(getTypeDefaults('image'), {
+      model: 'nano-banana',
+      quality: 'standard',
+      duration: null
+    });
+    assert.deepEqual(getTypeDefaults('video'), {
+      model: 'veo-3.1-lite',
+      quality: '720p',
+      duration: 5
+    });
+    assert.deepEqual(getTypeDefaults('music'), {
+      model: 'lyria-3.5',
+      quality: 'standard',
+      duration: 60
+    });
+  });
+});
+
+describe('catalog hardening unit tests', () => {
+  let unitHome;
+  let prevHome;
+
+  function seedAsset(overrides = {}) {
+    const job = createJob({
+      type: overrides.type || 'image',
+      prompt: overrides.prompt || 'unit test prompt',
+      model: overrides.model || 'nano-banana',
+      aspectRatio: overrides.aspectRatio || '1:1',
+      quality: overrides.quality || 'standard',
+      count: 1
+    });
+
+    const filePath = overrides.filePath ?? path.join(unitHome, `${job.id}.png`);
+    if (overrides.createFile !== false && !fs.existsSync(filePath)) {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, overrides.content ?? `content-${job.id}`);
+    }
+
+    return recordAsset({
+      jobId: job.id,
+      type: overrides.type || 'image',
+      prompt: overrides.prompt || 'unit test prompt',
+      model: overrides.model || 'nano-banana',
+      aspectRatio: overrides.aspectRatio || '1:1',
+      quality: overrides.quality || 'standard',
+      filePath,
+      tags: overrides.tags || [],
+      project: overrides.project || null,
+      expiresAt: overrides.expiresAt || null
+    });
+  }
+
+  before(() => {
+    prevHome = process.env.GFLOW_HOME;
+    unitHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-catalog-unit-'));
+    closeDb();
+    process.env.GFLOW_HOME = unitHome;
+  });
+
+  after(() => {
+    closeDb();
+    if (prevHome === undefined) {
+      delete process.env.GFLOW_HOME;
+    } else {
+      process.env.GFLOW_HOME = prevHome;
+    }
+    fs.rmSync(unitHome, { recursive: true, force: true });
+  });
+
+  it('deleteAsset deletes DB row before unlinking file and handles ENOENT gracefully', () => {
+    const asset = seedAsset({ prompt: 'db-first delete check' });
+    const db = getDb();
+
+    // Block SQLite DELETE to prove file on disk is left untouched when DB fails
+    db.exec(`
+      CREATE TRIGGER block_delete_test
+      BEFORE DELETE ON assets
+      WHEN OLD.id = '${asset.id}'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated db delete failure');
+      END;
+    `);
+    try {
+      assert.throws(() => deleteAsset(asset.id, { deleteFile: true }), /simulated db delete failure/);
+      assert.equal(fs.existsSync(asset.filePath), true);
+      assert.ok(getAsset(asset.id));
+    } finally {
+      db.exec('DROP TRIGGER IF EXISTS block_delete_test;');
+    }
+
+    // Missing file on disk (ENOENT) should still delete row and return fileDeleted: false
+    fs.unlinkSync(asset.filePath);
+    const res = deleteAsset(asset.id, { deleteFile: true });
+    assert.deepEqual(res, {
+      deleted: true,
+      id: asset.id,
+      fileDeleted: false,
+      filePath: asset.filePath
+    });
+    assert.equal(getAsset(asset.id), null);
+  });
+
+  it('pruneExpiredAssets deletes DB row before unlinking and reports DB and file failures', () => {
+    const past = new Date(Date.now() - 60_000).toISOString();
+    const dbFailAsset = seedAsset({ prompt: 'prune db fail', expiresAt: past });
+    const dirPath = path.join(unitHome, 'non-unlinkable-dir');
+    const fileFailAsset = seedAsset({
+      prompt: 'prune file fail',
+      filePath: dirPath,
+      createFile: false,
+      expiresAt: past
+    });
+    fs.mkdirSync(dirPath, { recursive: true });
+
+    const db = getDb();
+    db.exec(`
+      CREATE TRIGGER block_prune_db_fail
+      BEFORE DELETE ON assets
+      WHEN OLD.id = '${dbFailAsset.id}'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated prune db failure');
+      END;
+    `);
+
+    try {
+      const res = pruneExpiredAssets({ dryRun: false });
+      assert.equal(res.failedCount, 2);
+      assert.equal(res.failed.length, 2);
+
+      const dbErr = res.failed.find((f) => f.id === dbFailAsset.id);
+      assert.ok(dbErr);
+      assert.equal(dbErr.stage, 'db');
+      assert.match(dbErr.error, /simulated prune db failure/);
+      // File must stay untouched because DB delete failed first
+      assert.equal(fs.existsSync(dbFailAsset.filePath), true);
+      assert.ok(getAsset(dbFailAsset.id));
+
+      const fileErr = res.failed.find((f) => f.id === fileFailAsset.id);
+      assert.ok(fileErr);
+      assert.equal(fileErr.stage, 'file');
+      // DB row was deleted before unlink failed
+      assert.equal(getAsset(fileFailAsset.id), null);
+    } finally {
+      db.exec('DROP TRIGGER IF EXISTS block_prune_db_fail;');
+      deleteAsset(dbFailAsset.id, { deleteFile: true });
+    }
+  });
+
+  it('exportAssets disambiguates colliding basenames, case-only collisions, and pre-existing files', () => {
+    const a1 = seedAsset({
+      project: 'export-collision',
+      filePath: path.join(unitHome, 'dir1', 'hero.png'),
+      content: 'file-one'
+    });
+    const a2 = seedAsset({
+      project: 'export-collision',
+      filePath: path.join(unitHome, 'dir2', 'hero.png'),
+      content: 'file-two'
+    });
+    const a3 = seedAsset({
+      project: 'export-collision',
+      filePath: path.join(unitHome, 'dir3', 'HERO.PNG'),
+      content: 'file-three'
+    });
+    const a4 = seedAsset({
+      project: 'export-collision',
+      filePath: path.join(unitHome, 'dir4', 'existing.png'),
+      content: 'file-four'
+    });
+
+    const outDir = path.join(unitHome, 'export-out');
+    fs.mkdirSync(outDir, { recursive: true });
+    // Pre-populate both base name and _<id> name for a4 to force numeric suffix
+    fs.writeFileSync(path.join(outDir, 'existing.png'), 'pre-existing');
+    fs.writeFileSync(path.join(outDir, `existing_${a4.id}.png`), 'pre-existing-id');
+
+    const res = exportAssets({ outDir, project: 'export-collision' });
+    assert.equal(res.count, 4);
+
+    const manifest = JSON.parse(fs.readFileSync(res.manifestPath, 'utf8'));
+    assert.equal(manifest.count, 4);
+
+    const byId = new Map(manifest.assets.map((item) => [item.id, item]));
+    const exportedLowerNames = new Set(manifest.assets.map((item) => path.basename(item.exportedPath).toLowerCase()));
+    assert.equal(exportedLowerNames.size, 4);
+
+    assert.equal(fs.readFileSync(byId.get(a1.id).exportedPath, 'utf8'), 'file-one');
+    assert.equal(fs.readFileSync(byId.get(a2.id).exportedPath, 'utf8'), 'file-two');
+    assert.equal(fs.readFileSync(byId.get(a3.id).exportedPath, 'utf8'), 'file-three');
+    assert.equal(fs.readFileSync(byId.get(a4.id).exportedPath, 'utf8'), 'file-four');
+    assert.equal(path.basename(byId.get(a4.id).exportedPath), `existing_${a4.id}_2.png`);
+    // Pre-existing files were not overwritten
+    assert.equal(fs.readFileSync(path.join(outDir, 'existing.png'), 'utf8'), 'pre-existing');
+    assert.equal(fs.readFileSync(path.join(outDir, `existing_${a4.id}.png`), 'utf8'), 'pre-existing-id');
+  });
+
+  it('escapes LIKE wildcards in listAssets tags and searchAssets queries', () => {
+    const pctAsset = seedAsset({
+      project: 'like-test',
+      prompt: 'Save 50% today',
+      tags: ['100%']
+    });
+    seedAsset({
+      project: 'like-test',
+      prompt: 'Save 500 today',
+      tags: ['1000']
+    });
+    const underAsset = seedAsset({
+      project: 'like-test',
+      prompt: 'Code a_b pattern',
+      tags: ['a_b']
+    });
+    seedAsset({
+      project: 'like-test',
+      prompt: 'Code axb pattern',
+      tags: ['axb']
+    });
+    const slashAsset = seedAsset({
+      project: 'like-test',
+      prompt: 'Path c\\d segment',
+      tags: ['c\\d']
+    });
+
+    const pctTagged = listAssets({ project: 'like-test', tag: '100%' });
+    assert.deepEqual(pctTagged.map((a) => a.id), [pctAsset.id]);
+
+    const underTagged = listAssets({ project: 'like-test', tag: 'a_b' });
+    assert.deepEqual(underTagged.map((a) => a.id), [underAsset.id]);
+
+    const slashTagged = listAssets({ project: 'like-test', tag: 'c\\d' });
+    assert.deepEqual(slashTagged.map((a) => a.id), [slashAsset.id]);
+
+    const pctSearched = searchAssets('50%');
+    assert.deepEqual(pctSearched.map((a) => a.id), [pctAsset.id]);
+
+    const underSearched = searchAssets('a_b');
+    assert.deepEqual(underSearched.map((a) => a.id), [underAsset.id]);
+
+    const slashSearched = searchAssets('c\\d');
+    assert.deepEqual(slashSearched.map((a) => a.id), [slashAsset.id]);
+  });
+
+  it('normalizes limit and offset in listAssets and searchAssets', () => {
+    assert.deepEqual(listAssets({ limit: 0 }), []);
+    assert.deepEqual(listAssets({ limit: -1 }), []);
+    assert.ok(listAssets({ limit: undefined }).length > 0);
+    assert.ok(listAssets({ limit: Number.NaN }).length > 0);
+    assert.deepEqual(listAssets({ limit: 2, offset: -5 }).map((a) => a.id), listAssets({ limit: 2, offset: 0 }).map((a) => a.id));
+
+    assert.deepEqual(searchAssets('Save', { limit: 0 }), []);
+    assert.deepEqual(searchAssets('Save', { limit: -1 }), []);
+    assert.ok(searchAssets('Save', { limit: undefined }).length > 0);
+    assert.ok(searchAssets('Save', { limit: Number.NaN }).length > 0);
+  });
+});
+
+describe('JSON persistence hardening and input validation', () => {
+  function withTempHome(fn) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-harden-'));
+    const prev = process.env.GFLOW_HOME;
+    process.env.GFLOW_HOME = dir;
+    try {
+      return fn(dir);
+    } finally {
+      if (prev === undefined) delete process.env.GFLOW_HOME;
+      else process.env.GFLOW_HOME = prev;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it('preserves malformed and non-object config.json instead of silently resetting it', () => {
+    withTempHome((home) => {
+      const configFile = path.join(home, 'config.json');
+      const malformed = '{ "cdpPort": 9222, broken';
+      fs.writeFileSync(configFile, malformed, 'utf8');
+
+      const showRes = runGflow(['config', 'show', '--json'], { expectFail: true, home });
+      assert.notEqual(showRes.code, 0);
+      const showJson = JSON.parse(showRes.stdout);
+      assert.equal(showJson.ok, false);
+      assert.equal(fs.readFileSync(configFile, 'utf8'), malformed);
+
+      const setRes = runGflow(['config', 'set', 'headless', 'false', '--json'], { expectFail: true, home });
+      assert.notEqual(setRes.code, 0);
+      const setJson = JSON.parse(setRes.stdout);
+      assert.equal(setJson.ok, false);
+      assert.equal(fs.readFileSync(configFile, 'utf8'), malformed);
+
+      const arrayPayload = '["not-an-object"]';
+      fs.writeFileSync(configFile, arrayPayload, 'utf8');
+      assert.throws(() => loadConfig(), /JSON nesnesi/);
+      const arrShowRes = runGflow(['config', 'show', '--json'], { expectFail: true, home });
+      assert.notEqual(arrShowRes.code, 0);
+      assert.equal(JSON.parse(arrShowRes.stdout).ok, false);
+      assert.equal(fs.readFileSync(configFile, 'utf8'), arrayPayload);
+    });
+  });
+
+  it('preserves malformed and non-object presets.json on list, show, save, and delete', () => {
+    withTempHome((home) => {
+      const presetsFile = path.join(home, 'presets.json');
+      const malformed = '{ "custom": [';
+      fs.writeFileSync(presetsFile, malformed, 'utf8');
+
+      for (const args of [
+        ['preset', 'list', '--json'],
+        ['preset', 'show', 'youtube-thumb', '--json'],
+        ['preset', 'save', 'new-preset', '--json'],
+        ['preset', 'delete', 'new-preset', '--json']
+      ]) {
+        const res = runGflow(args, { expectFail: true, home });
+        assert.notEqual(res.code, 0);
+        assert.equal(JSON.parse(res.stdout).ok, false);
+        assert.equal(fs.readFileSync(presetsFile, 'utf8'), malformed);
+      }
+
+      const nonObject = '12345';
+      fs.writeFileSync(presetsFile, nonObject, 'utf8');
+      const listRes = runGflow(['preset', 'list', '--json'], { expectFail: true, home });
+      assert.notEqual(listRes.code, 0);
+      assert.equal(JSON.parse(listRes.stdout).ok, false);
+      const showRes = runGflow(['preset', 'show', 'youtube-thumb', '--json'], { expectFail: true, home });
+      assert.notEqual(showRes.code, 0);
+      assert.equal(JSON.parse(showRes.stdout).ok, false);
+      assert.equal(fs.readFileSync(presetsFile, 'utf8'), nonObject);
+    });
+  });
+
+  it('creates missing home directory in saveCachedModels and tolerates corrupt models-cache.json', () => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-missing-home-'));
+    const missingHome = path.join(parent, 'nested', 'gflow-home');
+    const prev = process.env.GFLOW_HOME;
+    process.env.GFLOW_HOME = missingHome;
+    try {
+      assert.equal(fs.existsSync(missingHome), false);
+      const cacheFile = saveCachedModels([
+        { id: 'live-model-1', displayName: 'Live Model 1', type: 'image' }
+      ]);
+      assert.ok(fs.existsSync(cacheFile));
+      const loaded = loadCachedModels();
+      assert.equal(loaded.length, 1);
+      assert.equal(loaded[0].id, 'live-model-1');
+
+      fs.writeFileSync(cacheFile, '{corrupt json', 'utf8');
+      assert.deepEqual(loadCachedModels(), []);
+    } finally {
+      if (prev === undefined) delete process.env.GFLOW_HOME;
+      else process.env.GFLOW_HOME = prev;
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  it('handles concurrent JSON writes safely without leftover temp files and cleans up on failure', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-concurrent-'));
+    try {
+      const env = { ...process.env, GFLOW_HOME: dir, NO_COLOR: '1' };
+      await Promise.all(
+        Array.from({ length: 8 }, (_, i) =>
+          execFileAsync(
+            process.execPath,
+            [BIN, 'config', 'set', 'cdpPort', String(9222 + i), '--json'],
+            { env, encoding: 'utf8' }
+          )
+        )
+      );
+
+      const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
+      assert.ok(cfg.cdpPort >= 9222 && cfg.cdpPort <= 9229);
+
+      await Promise.all(
+        Array.from({ length: 6 }, (_, i) =>
+          execFileAsync(
+            process.execPath,
+            [BIN, 'preset', 'save', `p-${i}`, '--suffix', `style-${i}`, '--json'],
+            { env, encoding: 'utf8' }
+          )
+        )
+      );
+
+      const presets = JSON.parse(fs.readFileSync(path.join(dir, 'presets.json'), 'utf8'));
+      assert.equal(typeof presets, 'object');
+      assert.ok(Object.keys(presets).length >= 1);
+
+      // Rename failure should throw and leave no temp file behind
+      const dirTarget = path.join(dir, 'existing-dir');
+      fs.mkdirSync(dirTarget);
+      assert.throws(() => writeJsonAtomic(dirTarget, { ok: true }));
+
+      const leftoverTmps = fs.readdirSync(dir).filter((f) => f.endsWith('.tmp'));
+      assert.deepEqual(leftoverTmps, []);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects inherited prototype keys in config and preset operations', () => {
+    withTempHome((home) => {
+      for (const badKey of ['__proto__', 'constructor', 'prototype', 'toString']) {
+        assert.throws(() => setConfigKey(badKey, 'x'), /Bilinmeyen ayar anahtarı/);
+        assert.equal(getPreset(badKey), null);
+        assert.equal(deletePreset(badKey), false);
+      }
+
+      for (const reserved of ['__proto__', 'constructor', 'prototype']) {
+        assert.throws(() => savePreset(reserved, { model: 'nano-banana' }), /Geçersiz preset adı/);
+        const cliSave = runGflow(['preset', 'save', reserved, '--json'], { expectFail: true, home });
+        assert.notEqual(cliSave.code, 0);
+        assert.equal(JSON.parse(cliSave.stdout).ok, false);
+      }
+
+      const cliShow = runGflow(['preset', 'show', 'toString', '--json'], { expectFail: true, home });
+      assert.equal(cliShow.code, 4);
+      assert.equal(JSON.parse(cliShow.stdout).ok, false);
+    });
+  });
+
+  it('enforces strict config type validation while preserving nullable and programmatic callers', () => {
+    withTempHome((home) => {
+      // Numeric validation
+      assert.equal(setConfigKey('cdpPort', '9333').cdpPort, 9333);
+      assert.equal(setConfigKey('cdpPort', 1).cdpPort, 1);
+      assert.equal(setConfigKey('cdpPort', 65535).cdpPort, 65535);
+      for (const badPort of ['', '   ', '0', '-1', '65536', '9222.5', 'abc', Infinity, NaN, true]) {
+        assert.throws(() => setConfigKey('cdpPort', badPort));
+      }
+
+      assert.equal(setConfigKey('autoPruneAfterHours', 48).autoPruneAfterHours, 48);
+      for (const badNum of ['', '   ', '0', '-10', 'abc', Infinity, NaN, false]) {
+        assert.throws(() => setConfigKey('autoPruneAfterHours', badNum));
+      }
+
+      // Boolean validation
+      assert.equal(setConfigKey('headless', false).headless, false);
+      assert.equal(setConfigKey('headless', true).headless, true);
+      assert.equal(setConfigKey('headless', 'FALSE').headless, false);
+      assert.equal(setConfigKey('headless', 'True').headless, true);
+      assert.equal(setConfigKey('headless', '0').headless, false);
+      assert.equal(setConfigKey('headless', '1').headless, true);
+      for (const badBool of ['yes', 'no', '2', '', '   ', 1, 0, null]) {
+        assert.throws(() => setConfigKey('headless', badBool));
+      }
+
+      // Array validation (fallbackUrls & musicFallbackUrls)
+      assert.deepEqual(
+        setConfigKey('fallbackUrls', ['https://a.example', 'https://b.example']).fallbackUrls,
+        ['https://a.example', 'https://b.example']
+      );
+      assert.deepEqual(
+        setConfigKey('fallbackUrls', '["https://c.example","https://d.example"]').fallbackUrls,
+        ['https://c.example', 'https://d.example']
+      );
+      assert.deepEqual(
+        setConfigKey('musicFallbackUrls', 'https://m1.example, https://m2.example').musicFallbackUrls,
+        ['https://m1.example', 'https://m2.example']
+      );
+      for (const badArr of ['{"url":"https://a.example"}', '123', 'true', 'null', '"https://a.example"', '[broken', [123], 42, null]) {
+        assert.throws(() => setConfigKey('fallbackUrls', badArr));
+      }
+
+      // Nullable keys (chromePath, outputDir)
+      assert.equal(setConfigKey('chromePath', '/usr/bin/chrome').chromePath, '/usr/bin/chrome');
+      assert.equal(setConfigKey('chromePath', 'null').chromePath, null);
+      assert.equal(setConfigKey('outputDir', '/tmp/gflow-out').outputDir, '/tmp/gflow-out');
+      assert.equal(setConfigKey('outputDir', '').outputDir, null);
+
+      // Programmatic caller via `prune --enable-auto` / `--disable-auto`
+      const pruneEnable = JSON.parse(runGflow(['prune', '--enable-auto', '24', '--dry-run', '--json'], { home }).stdout);
+      assert.equal(pruneEnable.ok, true);
+      assert.equal(pruneEnable.autoPruneEnabled, true);
+      assert.equal(pruneEnable.autoPruneAfterHours, 24);
+
+      const pruneDisable = JSON.parse(runGflow(['prune', '--disable-auto', '--dry-run', '--json'], { home }).stdout);
+      assert.equal(pruneDisable.ok, true);
+      assert.equal(pruneDisable.autoPruneEnabled, false);
+    });
   });
 });
