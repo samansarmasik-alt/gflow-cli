@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { getPaths } from './config.js';
+import { ensureDirs, getPaths, writeJsonAtomic } from './config.js';
 
 /**
  * Google Flow model kataloğu, doğrulama ve kredi hesaplama motoru.
@@ -218,14 +218,12 @@ export function loadCachedModels() {
 }
 
 export function saveCachedModels(entries) {
-  const { modelsCacheFile } = getPaths();
+  const { modelsCacheFile } = ensureDirs();
   const payload = {
     syncedAt: new Date().toISOString(),
     models: entries
   };
-  const tmp = `${modelsCacheFile}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmp, modelsCacheFile);
+  writeJsonAtomic(modelsCacheFile, payload);
   return modelsCacheFile;
 }
 
