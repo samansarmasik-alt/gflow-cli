@@ -7,7 +7,7 @@
     "gflow": "./bin/gflow.js"
   },
   "scripts": {
-    "test": "node --test test/gflow.test.js",
+    "test": "node --test test/*.test.js",
     "start": "node ./bin/gflow.js"
   },
   "keywords": [
