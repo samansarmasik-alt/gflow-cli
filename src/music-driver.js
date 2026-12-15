@@ -4,6 +4,7 @@ import { connectToStudioPage, launchManagedChrome } from './browser.js';
 import { ensureDirs, loadConfig } from './config.js';
 import { dismissModals, isMockMode } from './flow-driver.js';
 import { createHumanizer } from './humanizer.js';
+import { createMediaCaptureController } from './media-capture.js';
 import { resolveModel } from './models.js';
 
 // Geçerli minimal 44-byte RIFF/WAVE PCM header (mock/test modu için)
@@ -238,90 +239,19 @@ export async function runMusicGeneration(spec) {
       throw err;
     }
 
-    const existingAudio = await collectAudioUrls(conn.page);
-    const detectedUrls = [];
-    let clickedAt = 0;
-
-    const responseHandler = (res) => {
-      try {
-        const url = res.url();
-        const ct = (res.headers()['content-type'] || '').toLowerCase();
-        if (!isMusicClipUrl(url) && !/^audio\/(mpeg|mp3|wav|x-wav|mp4|aac|ogg|webm|flac)/i.test(ct)) {
-          return;
-        }
-        if (existingAudio.has(url)) return;
-        if (!clickedAt || Date.now() - clickedAt < 2500) {
-          existingAudio.add(url);
-          return;
-        }
-        if (!detectedUrls.includes(url)) {
-          detectedUrls.push(url);
-        }
-      } catch {
-        // ignore
-      }
-    };
-
-    conn.page.on('response', responseHandler);
-    onProgress(`Müzik üretimi başlatılıyor (${model?.displayName || modelId}, ~${duration}sn)...`);
-    clickedAt = Date.now();
-    await clickMusicGenerate(conn.page, customSelectors, human, { useCompose: inCompose });
-
     const timeoutMs = cfg.musicTimeoutMs || 240_000;
-    const deadline = Date.now() + timeoutMs;
-    const downloaded = [];
-    const seenUrls = new Set(existingAudio);
-
-    while (Date.now() < deadline && downloaded.length < count) {
-      while (detectedUrls.length > 0 && downloaded.length < count) {
-        const url = detectedUrls.shift();
-        if (seenUrls.has(url)) continue;
-        const data = await downloadFullAudio(conn.context, conn.page, url);
-        if (data && data.buffer.length >= 20_000) {
-          seenUrls.add(url);
-          const idx = downloaded.length;
-          const ext = guessAudioExt(data.contentType, url);
-          const assetId = assetIds[idx] || `mus_${Date.now()}_${idx}`;
-          const filePath = path.join(outputDir, `${assetId}_${modelId}.${ext}`);
-          fs.writeFileSync(filePath, data.buffer);
-          downloaded.push({
-            assetId,
-            filePath,
-            mimeType: data.contentType || 'audio/mp4',
-            sourceUrl: url
-          });
-        }
-      }
-
-      if (downloaded.length >= count) break;
-
-      if (Date.now() - clickedAt >= 3000) {
-        const domUrls = await collectAudioUrls(conn.page);
-        for (const url of domUrls) {
-          if (seenUrls.has(url)) continue;
-          const data = await downloadFullAudio(conn.context, conn.page, url);
-          if (data && data.buffer.length >= 20_000) {
-            seenUrls.add(url);
-            const idx = downloaded.length;
-            const ext = guessAudioExt(data.contentType, url);
-            const assetId = assetIds[idx] || `mus_${Date.now()}_${idx}`;
-            const filePath = path.join(outputDir, `${assetId}_${modelId}.${ext}`);
-            fs.writeFileSync(filePath, data.buffer);
-            downloaded.push({
-              assetId,
-              filePath,
-              mimeType: data.contentType || 'audio/mp4',
-              sourceUrl: url
-            });
-            if (downloaded.length >= count) break;
-          }
-        }
-      }
-
-      await new Promise((r) => setTimeout(r, 1500));
-    }
-
-    conn.page.off('response', responseHandler);
+    const downloaded = await captureMusicMediaOnPage({
+      context: conn.context,
+      page: conn.page,
+      modelId,
+      count,
+      outputDir,
+      assetIds,
+      timeoutMs,
+      onProgress,
+      progressMessage: `Müzik üretimi başlatılıyor (${model?.displayName || modelId}, ~${duration}sn)...`,
+      clickGenerate: () => clickMusicGenerate(conn.page, customSelectors, human, { useCompose: inCompose })
+    });
 
     if (downloaded.length === 0) {
       throw new Error(
@@ -349,6 +279,115 @@ export async function runMusicGeneration(spec) {
   } finally {
     await conn.disconnect();
   }
+}
+
+export async function captureMusicMediaOnPage({
+  context,
+  page,
+  modelId,
+  count = 1,
+  outputDir,
+  assetIds = [],
+  timeoutMs = 240_000,
+  domPollDelayMs = 3000,
+  pollIntervalMs = 1500,
+  maxAttempts = 3,
+  retryCooldownMs = 3000,
+  onProgress = () => {},
+  progressMessage = null,
+  clickGenerate,
+  collectAudio = collectAudioUrls,
+  downloadAudio = downloadFullAudio,
+  writeFile = fs.writeFileSync,
+  now = () => Date.now(),
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+}) {
+  const existingAudio = await collectAudio(page);
+  const controller = createMediaCaptureController({
+    page,
+    baselineKeys: existingAudio,
+    normalizeKey: (url) => String(url || ''),
+    matchResponse: (res) => {
+      const url = typeof res.url === 'function' ? res.url() : '';
+      const ct = String(res.headers?.()?.['content-type'] || '').toLowerCase();
+      return (
+        isMusicClipUrl(url) ||
+        /^audio\/(mpeg|mp3|wav|x-wav|mp4|aac|ogg|webm|flac)/i.test(ct)
+      );
+    },
+    maxAttempts,
+    maxKeyAttempts: maxAttempts,
+    retryCooldownMs,
+    now
+  });
+
+  return await controller.withCapture(async () => {
+    if (progressMessage) onProgress(progressMessage);
+    controller.markClick();
+    await clickGenerate();
+
+    const deadline = now() + timeoutMs;
+    const downloaded = [];
+
+    const saveAudio = (url, data) => {
+      const idx = downloaded.length;
+      const ext = guessAudioExt(data.contentType, url);
+      const assetId = assetIds[idx] || `mus_${now()}_${idx}`;
+      const filePath = path.join(outputDir, `${assetId}_${modelId}.${ext}`);
+      writeFile(filePath, data.buffer);
+      controller.markCaptured(url);
+      downloaded.push({
+        assetId,
+        filePath,
+        mimeType: data.contentType || 'audio/mp4',
+        sourceUrl: url
+      });
+    };
+
+    while (now() < deadline && downloaded.length < count) {
+      const ready = controller.drainReadyCandidates(now());
+      for (const item of ready) {
+        if (downloaded.length >= count) break;
+        if (!controller.canAttempt(item.url, now())) continue;
+        const data = await downloadAudio(context, page, item.url);
+        if (data && data.buffer && data.buffer.length >= 20_000) {
+          saveAudio(item.url, data);
+        } else {
+          const failure = controller.recordFailure(item.url, {
+            currentTime: now(),
+            reason: data ? 'undersized' : 'fetch_failed'
+          });
+          if (!failure.exhausted) {
+            controller.requeueCandidate(item);
+          }
+        }
+      }
+
+      if (downloaded.length >= count) break;
+
+      if (now() - controller.getClickedAt() >= domPollDelayMs) {
+        const domUrls = await collectAudio(page);
+        for (const url of domUrls) {
+          if (!controller.canAttempt(url, now())) continue;
+          const data = await downloadAudio(context, page, url);
+          if (data && data.buffer && data.buffer.length >= 20_000) {
+            saveAudio(url, data);
+            if (downloaded.length >= count) break;
+          } else {
+            controller.recordFailure(url, {
+              currentTime: now(),
+              reason: data ? 'undersized' : 'fetch_failed'
+            });
+          }
+        }
+      }
+
+      if (downloaded.length >= count) break;
+      await sleep(pollIntervalMs);
+    }
+
+    return downloaded;
+  });
 }
 
 async function inspectMusicSession(page) {

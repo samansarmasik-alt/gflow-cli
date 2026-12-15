@@ -5,7 +5,13 @@ import { getSessionStatus, loginFlow } from '../flow-driver.js';
 import { getMusicSessionStatus, loginMusicFlow } from '../music-driver.js';
 import { c, EXIT_CODES, printError, printJson } from '../output.js';
 
-export function registerAuthCommands(program) {
+export function registerAuthCommands(
+  program,
+  {
+    getSessionStatus: getFlowSessionStatus = getSessionStatus,
+    getMusicSessionStatus: getMusicStatus = getMusicSessionStatus
+  } = {}
+) {
   const auth = program
     .command('auth')
     .description('Google hesabı oturum yönetimi (Chrome CDP üzerinden güvenli giriş)');
@@ -72,7 +78,7 @@ export function registerAuthCommands(program) {
       try {
         const studio = String(opts.studio || 'flow').toLowerCase();
         if (studio === 'music') {
-          const ms = await getMusicSessionStatus({ mock: opts.mock });
+          const ms = await getMusicStatus({ mock: opts.mock });
           if (opts.json) {
             printJson({ ok: ms.authenticated, ...ms });
             if (!ms.authenticated) process.exitCode = EXIT_CODES.AUTH_REQUIRED;
@@ -87,13 +93,17 @@ export function registerAuthCommands(program) {
           return;
         }
 
-        const status = await getSessionStatus({ mock: opts.mock });
+        const status = await getFlowSessionStatus({ mock: opts.mock });
         const musicStatus =
-          studio === 'all' ? await getMusicSessionStatus({ mock: opts.mock }).catch(() => null) : null;
+          studio === 'all' ? await getMusicStatus({ mock: opts.mock }).catch(() => null) : null;
+        const ok =
+          studio === 'all'
+            ? Boolean(status.authenticated) && Boolean(musicStatus?.authenticated)
+            : Boolean(status.authenticated);
 
         if (opts.json) {
-          printJson({ ok: status.authenticated, ...status, ...(musicStatus ? { music: musicStatus } : {}) });
-          if (!status.authenticated) process.exitCode = EXIT_CODES.AUTH_REQUIRED;
+          printJson({ ok, ...status, ...(musicStatus ? { music: musicStatus } : {}) });
+          if (!ok) process.exitCode = EXIT_CODES.AUTH_REQUIRED;
           return;
         }
         if (status.authenticated) {
@@ -103,16 +113,16 @@ export function registerAuthCommands(program) {
             `  Kredi  : ${status.credits !== null ? c('yellow', status.credits) : '(okunamadı)'}\n`
           );
           process.stdout.write(`  URL    : ${status.url}\n`);
-          if (musicStatus) {
+          if (studio === 'all') {
             process.stdout.write(
-              `  Music  : ${musicStatus.authenticated ? c('green', 'aktif') : c('red', 'kapalı')}\n`
+              `  Music  : ${musicStatus?.authenticated ? c('green', 'aktif') : c('red', 'kapalı')}\n`
             );
           }
         } else {
           process.stdout.write(`${c('red', '✗ Oturum aktif değil')}\n`);
           process.stdout.write(`  Giriş yapmak için: ${c('cyan', 'gflow auth login')}\n`);
-          process.exitCode = EXIT_CODES.AUTH_REQUIRED;
         }
+        if (!ok) process.exitCode = EXIT_CODES.AUTH_REQUIRED;
       } catch (err) {
         printError(err.message, {
           json: opts.json,

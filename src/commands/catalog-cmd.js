@@ -40,7 +40,7 @@ export function registerCatalogCommands(program) {
         tag: opts.tag || null,
         jobId: opts.job || null,
         favorite: Boolean(opts.favorites),
-        limit: Number(opts.limit) || 20
+        limit: opts.limit
       });
 
       if (opts.json) {
@@ -110,7 +110,7 @@ export function registerCatalogCommands(program) {
     .action((query, opts) => {
       const items = searchAssets(query, {
         type: opts.type || null,
-        limit: Number(opts.limit) || 25
+        limit: opts.limit
       });
 
       if (opts.json) {

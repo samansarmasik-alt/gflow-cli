@@ -8,10 +8,10 @@
   },
   "scripts": {
     "lint": "eslint bin src test",
-    "test": "node --test test/unit/*.test.js test/gflow.test.js",
-    "test:unit": "node --test test/unit/*.test.js",
+    "test": "node --test test/unit/*.test.js test/*.test.js",
+    "test:unit": "node --test test/unit/*.test.js test/media-capture.test.js",
     "test:e2e": "node --test test/gflow.test.js",
-    "test:coverage": "node --test --experimental-test-coverage --test-coverage-exclude='src/browser.js' --test-coverage-exclude='src/flow-driver.js' --test-coverage-exclude='src/music-driver.js' --test-coverage-exclude='test/**' --test-coverage-lines=80 --test-coverage-branches=65 test/unit/*.test.js test/gflow.test.js",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-exclude='src/browser.js' --test-coverage-exclude='src/flow-driver.js' --test-coverage-exclude='src/music-driver.js' --test-coverage-exclude='test/**' --test-coverage-lines=80 --test-coverage-branches=65 test/unit/*.test.js test/*.test.js",
     "start": "node ./bin/gflow.js"
   },
   "keywords": [

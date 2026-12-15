@@ -56,7 +56,7 @@ describe('src/config.js unit tests', () => {
     assert.equal(customPaths.imagesDir, path.join(path.resolve(customOut), 'images'));
   });
 
-  it('loads defaults, saves patches atomically, and recovers from corrupt config.json', () => {
+  it('loads defaults, saves patches atomically, and rejects corrupt config.json without overwriting it', () => {
     const initial = loadConfig();
     assert.deepEqual(initial, DEFAULT_CONFIG);
 
@@ -65,9 +65,11 @@ describe('src/config.js unit tests', () => {
     assert.equal(updated.cdpPort, 9333);
     assert.equal(loadConfig().cdpPort, 9333);
 
-    // Corrupt JSON falls back to defaults cleanly
-    fs.writeFileSync(getPaths().configFile, '{corrupt json', 'utf8');
-    assert.deepEqual(loadConfig(), DEFAULT_CONFIG);
+    // Corrupt JSON throws instead of silently resetting user config
+    const configFile = getPaths().configFile;
+    fs.writeFileSync(configFile, '{corrupt json', 'utf8');
+    assert.throws(() => loadConfig(), /Ayar dosyası okunamadı/);
+    assert.equal(fs.readFileSync(configFile, 'utf8'), '{corrupt json');
   });
 
   it('validates and coerces types in setConfigKey', () => {

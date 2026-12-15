@@ -144,11 +144,16 @@ describe('src/models.js unit tests', () => {
     assert.equal(freeImg.requiresConfirmation, false);
     assert.equal(freeImg.duration, null);
 
-    const paidImg = estimateCredits({ type: 'image', modelId: 'nano-banana', quality: '4k', count: 10 });
-    assert.equal(paidImg.count, 4); // clamped to maxCount
+    const paidImg = estimateCredits({ type: 'image', modelId: 'nano-banana', quality: '4k', count: 4 });
+    assert.equal(paidImg.count, 4);
     assert.equal(paidImg.estimatedTotalCredits, 20);
     assert.equal(paidImg.isFree, false);
     assert.equal(paidImg.requiresConfirmation, true);
+
+    assert.throws(
+      () => estimateCredits({ type: 'image', modelId: 'nano-banana', quality: '4k', count: 10 }),
+      /Adet/
+    );
 
     const fixedVid = estimateCredits({ type: 'video', modelId: 'veo-3.1-lite', quality: '1080p', count: 2 });
     assert.equal(fixedVid.creditsPerItem, 20);

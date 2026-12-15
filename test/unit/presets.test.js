@@ -92,11 +92,13 @@ describe('src/presets.js unit tests', () => {
     assert.equal(getPreset('temp-style'), null);
   });
 
-  it('recovers cleanly when presets.json contains invalid JSON', () => {
+  it('rejects invalid JSON in presets.json without silently discarding it', () => {
     ensureDirs();
-    fs.writeFileSync(getPaths().presetsFile, '{invalid', 'utf8');
-    assert.equal(listPresets().length, Object.keys(BUILTIN_PRESETS).length);
-    assert.equal(getPreset('cinematic')?.name, 'cinematic');
+    const presetsFile = getPaths().presetsFile;
+    fs.writeFileSync(presetsFile, '{invalid', 'utf8');
+    assert.throws(() => listPresets(), /Preset dosyası okunamadı/);
+    assert.throws(() => getPreset('cinematic'), /Preset dosyası okunamadı/);
+    assert.equal(fs.readFileSync(presetsFile, 'utf8'), '{invalid');
   });
 
   it('applies preset defaults, joins prompt prefix/suffix, and deduplicates tags without overriding CLI flags', () => {
