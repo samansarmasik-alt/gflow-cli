@@ -17,11 +17,22 @@ export function getDb() {
       // ignore
     }
   }
-  _db = new DatabaseSync(dbFile);
+  const db = new DatabaseSync(dbFile);
+  try {
+    db.exec('PRAGMA busy_timeout = 5000;');
+    db.exec('PRAGMA journal_mode = WAL;');
+    db.exec('PRAGMA foreign_keys = ON;');
+    migrate(db);
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+  _db = db;
   _dbPath = dbFile;
-  _db.exec('PRAGMA journal_mode = WAL;');
-  _db.exec('PRAGMA foreign_keys = ON;');
-  migrate(_db);
   return _db;
 }
 
@@ -38,90 +49,102 @@ export function closeDb() {
 }
 
 function migrate(db) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS sequences (
-      name TEXT PRIMARY KEY,
-      value INTEGER NOT NULL DEFAULT 0
-    );
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS sequences (
+        name TEXT PRIMARY KEY,
+        value INTEGER NOT NULL DEFAULT 0
+      );
 
-    CREATE TABLE IF NOT EXISTS jobs (
-      id TEXT PRIMARY KEY,
-      type TEXT NOT NULL,
-      prompt TEXT NOT NULL,
-      negative_prompt TEXT,
-      model TEXT NOT NULL,
-      aspect_ratio TEXT NOT NULL,
-      quality TEXT NOT NULL,
-      count INTEGER NOT NULL,
-      duration INTEGER,
-      audio INTEGER DEFAULT 1,
-      credits_spent REAL NOT NULL DEFAULT 0,
-      account_email TEXT,
-      project TEXT,
-      parent_id TEXT,
-      status TEXT NOT NULL DEFAULT 'completed',
-      created_at TEXT NOT NULL
-    );
+      CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY,
+        type TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        negative_prompt TEXT,
+        model TEXT NOT NULL,
+        aspect_ratio TEXT NOT NULL,
+        quality TEXT NOT NULL,
+        count INTEGER NOT NULL,
+        duration INTEGER,
+        audio INTEGER DEFAULT 1,
+        credits_spent REAL NOT NULL DEFAULT 0,
+        account_email TEXT,
+        project TEXT,
+        parent_id TEXT,
+        status TEXT NOT NULL DEFAULT 'completed',
+        created_at TEXT NOT NULL
+      );
 
-    CREATE TABLE IF NOT EXISTS assets (
-      id TEXT PRIMARY KEY,
-      job_id TEXT NOT NULL,
-      type TEXT NOT NULL,
-      prompt TEXT NOT NULL,
-      negative_prompt TEXT,
-      model TEXT NOT NULL,
-      aspect_ratio TEXT NOT NULL,
-      quality TEXT NOT NULL,
-      duration INTEGER,
-      seed TEXT,
-      audio INTEGER DEFAULT 1,
-      credits_spent REAL NOT NULL DEFAULT 0,
-      account_email TEXT,
-      file_path TEXT NOT NULL,
-      file_size INTEGER DEFAULT 0,
-      mime_type TEXT,
-      sha256 TEXT,
-      parent_id TEXT,
-      ref_ids TEXT,
-      project TEXT,
-      tags TEXT DEFAULT '[]',
-      favorite INTEGER NOT NULL DEFAULT 0,
-      notes TEXT,
-      source_url TEXT,
-      created_at TEXT NOT NULL,
-      FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
-    );
+      CREATE TABLE IF NOT EXISTS assets (
+        id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        negative_prompt TEXT,
+        model TEXT NOT NULL,
+        aspect_ratio TEXT NOT NULL,
+        quality TEXT NOT NULL,
+        duration INTEGER,
+        seed TEXT,
+        audio INTEGER DEFAULT 1,
+        credits_spent REAL NOT NULL DEFAULT 0,
+        account_email TEXT,
+        file_path TEXT NOT NULL,
+        file_size INTEGER DEFAULT 0,
+        mime_type TEXT,
+        sha256 TEXT,
+        parent_id TEXT,
+        ref_ids TEXT,
+        project TEXT,
+        tags TEXT DEFAULT '[]',
+        favorite INTEGER NOT NULL DEFAULT 0,
+        notes TEXT,
+        source_url TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+      );
 
-    CREATE INDEX IF NOT EXISTS idx_assets_type ON assets(type);
-    CREATE INDEX IF NOT EXISTS idx_assets_project ON assets(project);
-    CREATE INDEX IF NOT EXISTS idx_assets_created ON assets(created_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_assets_parent ON assets(parent_id);
-  `);
+      CREATE INDEX IF NOT EXISTS idx_assets_type ON assets(type);
+      CREATE INDEX IF NOT EXISTS idx_assets_project ON assets(project);
+      CREATE INDEX IF NOT EXISTS idx_assets_created ON assets(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_assets_parent ON assets(parent_id);
+    `);
 
-  // Non-destructive column migrations
-  const cols = new Set(db.prepare('PRAGMA table_info(assets)').all().map((c) => c.name));
-  if (!cols.has('expires_at')) {
-    db.exec('ALTER TABLE assets ADD COLUMN expires_at TEXT;');
-  }
-  if (!cols.has('original_dir')) {
-    db.exec('ALTER TABLE assets ADD COLUMN original_dir TEXT;');
-  }
-  if (!cols.has('lyrics')) {
-    db.exec('ALTER TABLE assets ADD COLUMN lyrics TEXT;');
-  }
-  if (!cols.has('instrumental')) {
-    db.exec('ALTER TABLE assets ADD COLUMN instrumental INTEGER NOT NULL DEFAULT 0;');
+    // Non-destructive column migrations
+    const cols = new Set(db.prepare('PRAGMA table_info(assets)').all().map((c) => c.name));
+    if (!cols.has('expires_at')) {
+      db.exec('ALTER TABLE assets ADD COLUMN expires_at TEXT;');
+    }
+    if (!cols.has('original_dir')) {
+      db.exec('ALTER TABLE assets ADD COLUMN original_dir TEXT;');
+    }
+    if (!cols.has('lyrics')) {
+      db.exec('ALTER TABLE assets ADD COLUMN lyrics TEXT;');
+    }
+    if (!cols.has('instrumental')) {
+      db.exec('ALTER TABLE assets ADD COLUMN instrumental INTEGER NOT NULL DEFAULT 0;');
+    }
+
+    db.exec('COMMIT;');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK;');
+    } catch {
+      // ignore
+    }
+    throw err;
   }
 }
 
 export function nextId(prefix) {
   const db = getDb();
-  const row = db.prepare('SELECT value FROM sequences WHERE name = ?').get(prefix);
-  const next = (row ? row.value : 0) + 1;
-  db.prepare(
-    'INSERT INTO sequences (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value'
-  ).run(prefix, next);
-  return `${prefix}_${String(next).padStart(4, '0')}`;
+  const row = db
+    .prepare(
+      'INSERT INTO sequences (name, value) VALUES (?, 1) ON CONFLICT(name) DO UPDATE SET value = sequences.value + 1 RETURNING value'
+    )
+    .get(prefix);
+  return `${prefix}_${String(row.value).padStart(4, '0')}`;
 }
 
 export function computeSha256(filePath) {
