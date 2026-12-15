@@ -6,18 +6,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { chromium } from 'playwright-core';
 import { connectToStudioPage, isCdpAlive, launchManagedChrome } from '../src/browser.js';
-import { getPaths, loadConfig, saveConfig, setConfigKey, validateCdpPort } from '../src/config.js';
+import { getPaths, loadConfig, saveConfig, setConfigKey, validateCdpPort, writeJsonAtomic } from '../src/config.js';
 import { createHumanizer } from '../src/humanizer.js';
+import { loadCachedModels, saveCachedModels } from '../src/models.js';
+import { deletePreset, getPreset, savePreset } from '../src/presets.js';
+
+const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(__dirname, '..', 'bin', 'gflow.js');
 
 let tmpHome;
 
-function runGflow(args, { expectFail = false } = {}) {
-  const env = { ...process.env, GFLOW_HOME: tmpHome, NO_COLOR: '1' };
+function runGflow(args, { expectFail = false, home = tmpHome } = {}) {
+  const env = { ...process.env, GFLOW_HOME: home, NO_COLOR: '1' };
   try {
     const stdout = execFileSync(process.execPath, [BIN, ...args], {
       env,
@@ -877,5 +882,227 @@ process.on('SIGTERM', () => {
     const pid2 = Number(fs.readFileSync(pidFile, 'utf8').trim());
     assert.equal(isPidAlive(pid2), false);
     assert.equal(fs.existsSync(cdpSessionFile), false);
+  });
+});
+
+describe('JSON persistence hardening and input validation', () => {
+  function withTempHome(fn) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-harden-'));
+    const prev = process.env.GFLOW_HOME;
+    process.env.GFLOW_HOME = dir;
+    try {
+      return fn(dir);
+    } finally {
+      if (prev === undefined) delete process.env.GFLOW_HOME;
+      else process.env.GFLOW_HOME = prev;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it('preserves malformed and non-object config.json instead of silently resetting it', () => {
+    withTempHome((home) => {
+      const configFile = path.join(home, 'config.json');
+      const malformed = '{ "cdpPort": 9222, broken';
+      fs.writeFileSync(configFile, malformed, 'utf8');
+
+      const showRes = runGflow(['config', 'show', '--json'], { expectFail: true, home });
+      assert.notEqual(showRes.code, 0);
+      const showJson = JSON.parse(showRes.stdout);
+      assert.equal(showJson.ok, false);
+      assert.equal(fs.readFileSync(configFile, 'utf8'), malformed);
+
+      const setRes = runGflow(['config', 'set', 'headless', 'false', '--json'], { expectFail: true, home });
+      assert.notEqual(setRes.code, 0);
+      const setJson = JSON.parse(setRes.stdout);
+      assert.equal(setJson.ok, false);
+      assert.equal(fs.readFileSync(configFile, 'utf8'), malformed);
+
+      const arrayPayload = '["not-an-object"]';
+      fs.writeFileSync(configFile, arrayPayload, 'utf8');
+      assert.throws(() => loadConfig(), /JSON nesnesi/);
+      const arrShowRes = runGflow(['config', 'show', '--json'], { expectFail: true, home });
+      assert.notEqual(arrShowRes.code, 0);
+      assert.equal(JSON.parse(arrShowRes.stdout).ok, false);
+      assert.equal(fs.readFileSync(configFile, 'utf8'), arrayPayload);
+    });
+  });
+
+  it('preserves malformed and non-object presets.json on list, show, save, and delete', () => {
+    withTempHome((home) => {
+      const presetsFile = path.join(home, 'presets.json');
+      const malformed = '{ "custom": [';
+      fs.writeFileSync(presetsFile, malformed, 'utf8');
+
+      for (const args of [
+        ['preset', 'list', '--json'],
+        ['preset', 'show', 'youtube-thumb', '--json'],
+        ['preset', 'save', 'new-preset', '--json'],
+        ['preset', 'delete', 'new-preset', '--json']
+      ]) {
+        const res = runGflow(args, { expectFail: true, home });
+        assert.notEqual(res.code, 0);
+        assert.equal(JSON.parse(res.stdout).ok, false);
+        assert.equal(fs.readFileSync(presetsFile, 'utf8'), malformed);
+      }
+
+      const nonObject = '12345';
+      fs.writeFileSync(presetsFile, nonObject, 'utf8');
+      const listRes = runGflow(['preset', 'list', '--json'], { expectFail: true, home });
+      assert.notEqual(listRes.code, 0);
+      assert.equal(JSON.parse(listRes.stdout).ok, false);
+      const showRes = runGflow(['preset', 'show', 'youtube-thumb', '--json'], { expectFail: true, home });
+      assert.notEqual(showRes.code, 0);
+      assert.equal(JSON.parse(showRes.stdout).ok, false);
+      assert.equal(fs.readFileSync(presetsFile, 'utf8'), nonObject);
+    });
+  });
+
+  it('creates missing home directory in saveCachedModels and tolerates corrupt models-cache.json', () => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-missing-home-'));
+    const missingHome = path.join(parent, 'nested', 'gflow-home');
+    const prev = process.env.GFLOW_HOME;
+    process.env.GFLOW_HOME = missingHome;
+    try {
+      assert.equal(fs.existsSync(missingHome), false);
+      const cacheFile = saveCachedModels([
+        { id: 'live-model-1', displayName: 'Live Model 1', type: 'image' }
+      ]);
+      assert.ok(fs.existsSync(cacheFile));
+      const loaded = loadCachedModels();
+      assert.equal(loaded.length, 1);
+      assert.equal(loaded[0].id, 'live-model-1');
+
+      fs.writeFileSync(cacheFile, '{corrupt json', 'utf8');
+      assert.deepEqual(loadCachedModels(), []);
+    } finally {
+      if (prev === undefined) delete process.env.GFLOW_HOME;
+      else process.env.GFLOW_HOME = prev;
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  it('handles concurrent JSON writes safely without leftover temp files and cleans up on failure', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-concurrent-'));
+    try {
+      const env = { ...process.env, GFLOW_HOME: dir, NO_COLOR: '1' };
+      await Promise.all(
+        Array.from({ length: 8 }, (_, i) =>
+          execFileAsync(
+            process.execPath,
+            [BIN, 'config', 'set', 'cdpPort', String(9222 + i), '--json'],
+            { env, encoding: 'utf8' }
+          )
+        )
+      );
+
+      const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
+      assert.ok(cfg.cdpPort >= 9222 && cfg.cdpPort <= 9229);
+
+      await Promise.all(
+        Array.from({ length: 6 }, (_, i) =>
+          execFileAsync(
+            process.execPath,
+            [BIN, 'preset', 'save', `p-${i}`, '--suffix', `style-${i}`, '--json'],
+            { env, encoding: 'utf8' }
+          )
+        )
+      );
+
+      const presets = JSON.parse(fs.readFileSync(path.join(dir, 'presets.json'), 'utf8'));
+      assert.equal(typeof presets, 'object');
+      assert.ok(Object.keys(presets).length >= 1);
+
+      // Rename failure should throw and leave no temp file behind
+      const dirTarget = path.join(dir, 'existing-dir');
+      fs.mkdirSync(dirTarget);
+      assert.throws(() => writeJsonAtomic(dirTarget, { ok: true }));
+
+      const leftoverTmps = fs.readdirSync(dir).filter((f) => f.endsWith('.tmp'));
+      assert.deepEqual(leftoverTmps, []);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects inherited prototype keys in config and preset operations', () => {
+    withTempHome((home) => {
+      for (const badKey of ['__proto__', 'constructor', 'prototype', 'toString']) {
+        assert.throws(() => setConfigKey(badKey, 'x'), /Bilinmeyen ayar anahtarı/);
+        assert.equal(getPreset(badKey), null);
+        assert.equal(deletePreset(badKey), false);
+      }
+
+      for (const reserved of ['__proto__', 'constructor', 'prototype']) {
+        assert.throws(() => savePreset(reserved, { model: 'nano-banana' }), /Geçersiz preset adı/);
+        const cliSave = runGflow(['preset', 'save', reserved, '--json'], { expectFail: true, home });
+        assert.notEqual(cliSave.code, 0);
+        assert.equal(JSON.parse(cliSave.stdout).ok, false);
+      }
+
+      const cliShow = runGflow(['preset', 'show', 'toString', '--json'], { expectFail: true, home });
+      assert.equal(cliShow.code, 4);
+      assert.equal(JSON.parse(cliShow.stdout).ok, false);
+    });
+  });
+
+  it('enforces strict config type validation while preserving nullable and programmatic callers', () => {
+    withTempHome((home) => {
+      // Numeric validation
+      assert.equal(setConfigKey('cdpPort', '9333').cdpPort, 9333);
+      assert.equal(setConfigKey('cdpPort', 1).cdpPort, 1);
+      assert.equal(setConfigKey('cdpPort', 65535).cdpPort, 65535);
+      for (const badPort of ['', '   ', '0', '-1', '65536', '9222.5', 'abc', Infinity, NaN, true]) {
+        assert.throws(() => setConfigKey('cdpPort', badPort));
+      }
+
+      assert.equal(setConfigKey('autoPruneAfterHours', 48).autoPruneAfterHours, 48);
+      for (const badNum of ['', '   ', '0', '-10', 'abc', Infinity, NaN, false]) {
+        assert.throws(() => setConfigKey('autoPruneAfterHours', badNum));
+      }
+
+      // Boolean validation
+      assert.equal(setConfigKey('headless', false).headless, false);
+      assert.equal(setConfigKey('headless', true).headless, true);
+      assert.equal(setConfigKey('headless', 'FALSE').headless, false);
+      assert.equal(setConfigKey('headless', 'True').headless, true);
+      assert.equal(setConfigKey('headless', '0').headless, false);
+      assert.equal(setConfigKey('headless', '1').headless, true);
+      for (const badBool of ['yes', 'no', '2', '', '   ', 1, 0, null]) {
+        assert.throws(() => setConfigKey('headless', badBool));
+      }
+
+      // Array validation (fallbackUrls & musicFallbackUrls)
+      assert.deepEqual(
+        setConfigKey('fallbackUrls', ['https://a.example', 'https://b.example']).fallbackUrls,
+        ['https://a.example', 'https://b.example']
+      );
+      assert.deepEqual(
+        setConfigKey('fallbackUrls', '["https://c.example","https://d.example"]').fallbackUrls,
+        ['https://c.example', 'https://d.example']
+      );
+      assert.deepEqual(
+        setConfigKey('musicFallbackUrls', 'https://m1.example, https://m2.example').musicFallbackUrls,
+        ['https://m1.example', 'https://m2.example']
+      );
+      for (const badArr of ['{"url":"https://a.example"}', '123', 'true', 'null', '"https://a.example"', '[broken', [123], 42, null]) {
+        assert.throws(() => setConfigKey('fallbackUrls', badArr));
+      }
+
+      // Nullable keys (chromePath, outputDir)
+      assert.equal(setConfigKey('chromePath', '/usr/bin/chrome').chromePath, '/usr/bin/chrome');
+      assert.equal(setConfigKey('chromePath', 'null').chromePath, null);
+      assert.equal(setConfigKey('outputDir', '/tmp/gflow-out').outputDir, '/tmp/gflow-out');
+      assert.equal(setConfigKey('outputDir', '').outputDir, null);
+
+      // Programmatic caller via `prune --enable-auto` / `--disable-auto`
+      const pruneEnable = JSON.parse(runGflow(['prune', '--enable-auto', '24', '--dry-run', '--json'], { home }).stdout);
+      assert.equal(pruneEnable.ok, true);
+      assert.equal(pruneEnable.autoPruneEnabled, true);
+      assert.equal(pruneEnable.autoPruneAfterHours, 24);
+
+      const pruneDisable = JSON.parse(runGflow(['prune', '--disable-auto', '--dry-run', '--json'], { home }).stdout);
+      assert.equal(pruneDisable.ok, true);
+      assert.equal(pruneDisable.autoPruneEnabled, false);
+    });
   });
 });
