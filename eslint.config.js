@@ -67,7 +67,7 @@ export default [
     }
   },
   {
-    files: ['src/flow-driver.js', 'src/music-driver.js', 'src/browser.js'],
+    files: ['src/flow-driver.js', 'src/music-driver.js', 'src/browser.js', 'src/humanizer.js'],
     languageOptions: {
       globals: {
         ...nodeGlobals,
