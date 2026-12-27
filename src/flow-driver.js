@@ -140,6 +140,15 @@ function createUiSettingError(message, details = {}) {
   return err;
 }
 
+async function pollUntil(check, timeoutMs, intervalMs = 150) {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await check())) {
+    if (Date.now() >= deadline) return false;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return true;
+}
+
 async function readToggleState(locator) {
   const ariaChecked = await locator.getAttribute('aria-checked').catch(() => null);
   if (ariaChecked === 'true' || ariaChecked === 'false') {
@@ -858,8 +867,9 @@ export async function applySettingsOnPage(
         { setting: settingName, expected: expectedDesc }
       );
     }
-    const currentState = await readToggleState(locator);
-    if (currentState !== true) {
+    // Menü açılırken aria-checked kısa süre eski değeri gösterebilir
+    const isOn = async () => (await readToggleState(locator)) === true;
+    if (!(await pollUntil(isOn, 600))) {
       try {
         await click(locator);
       } catch (cause) {
@@ -870,8 +880,8 @@ export async function applySettingsOnPage(
       }
       await wait(150, 300);
     }
-    const verifiedState = await readToggleState(locator);
-    if (verifiedState !== true) {
+    if (!(await pollUntil(isOn, 2000))) {
+      const verifiedState = await readToggleState(locator);
       throw createUiSettingError(
         `Ayar durumu doğrulanamadı (${settingName}: ${expectedDesc}, durum: ${verifiedState}).`,
         { setting: settingName, expected: expectedDesc, actual: verifiedState }
@@ -908,16 +918,46 @@ export async function applySettingsOnPage(
     if (type) {
       const typeRx = type === 'image' ? /resim|image/i : /video/i;
       const typeRadio = page.locator('button[role="radio"]').filter({ hasText: typeRx }).first();
+      await pollUntil(() => typeRadio.isVisible().catch(() => false), 3000);
       await selectAndVerifyRadio(typeRadio, 'type', type);
     }
 
     // 2) En-boy oranı (16:9, 4:3, 1:1, 3:4, 9:16)
     if (aspectRatio) {
-      const ratioRadio = page
-        .locator('button[role="radio"]')
-        .filter({ hasText: new RegExp(`\\b${escapeRegex(aspectRatio)}\\b`) })
+      const ratioRx = new RegExp(`\\b${escapeRegex(aspectRatio)}\\b`);
+      const ratioDropdown = page
+        .locator('button[aria-label*="En-boy oranı" i], button[aria-label*="Aspect ratio" i]')
         .first();
-      await selectAndVerifyRadio(ratioRadio, 'aspectRatio', aspectRatio);
+      if (await ratioDropdown.isVisible().catch(() => false)) {
+        // Yeni arayüz: oran radyo grubu yerine açılır menüde
+        const isSelected = async () => ratioRx.test(await ratioDropdown.innerText().catch(() => ''));
+        if (!(await isSelected())) {
+          try {
+            await click(ratioDropdown);
+            await wait(220, 420);
+            await click(
+              page
+                .locator('[role="menuitem"], [role="menuitemradio"], [role="option"]')
+                .filter({ hasText: ratioRx })
+                .first()
+            );
+          } catch (cause) {
+            throw createUiSettingError(
+              `En-boy oranı seçilemedi (${aspectRatio}): ${cause.message}`,
+              { setting: 'aspectRatio', expected: aspectRatio, cause }
+            );
+          }
+        }
+        if (!(await pollUntil(isSelected, 2000))) {
+          throw createUiSettingError(
+            `En-boy oranı doğrulanamadı (${aspectRatio}).`,
+            { setting: 'aspectRatio', expected: aspectRatio }
+          );
+        }
+      } else {
+        const ratioRadio = page.locator('button[role="radio"]').filter({ hasText: ratioRx }).first();
+        await selectAndVerifyRadio(ratioRadio, 'aspectRatio', aspectRatio);
+      }
     }
 
     // 3) Kalite (Düşük / Orta / Yüksek veya Low / Medium / High veya 360p/720p/1080p/4k)
@@ -933,7 +973,11 @@ export async function applySettingsOnPage(
       };
       const qRx = qMap[quality] || new RegExp(escapeRegex(quality), 'i');
       const qRadio = page.locator('button[role="radio"]').filter({ hasText: qRx }).first();
-      await selectAndVerifyRadio(qRadio, 'quality', quality);
+      // Yeni arayüzde görsel için kalite seçeneği yok; varsayılan kalitede bu adım atlanır
+      const qualityOptional = type === 'image' && quality === 'standard';
+      if (!qualityOptional || (await qRadio.isVisible().catch(() => false))) {
+        await selectAndVerifyRadio(qRadio, 'quality', quality);
+      }
     }
 
     // 4) Adet (x1, x2, x3, x4)

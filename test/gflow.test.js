@@ -2405,6 +2405,67 @@ describe('platform-aware clearing and fail-fast UI setting verification', () => 
     );
   });
 
+  it('supports the aspect ratio dropdown and missing image quality control', async () => {
+    const human = createHumanizer({ enabled: false });
+    const createDropdownPage = ({ sticky = false } = {}) => {
+      const page = createFlowSettingsMockPage({
+        radios: [
+          { text: 'Image', checked: true },
+          { text: 'x1', checked: true }
+        ]
+      });
+      const state = { ratio: '16:9', clicks: 0 };
+      const baseLocator = page.locator.bind(page);
+      const dropdown = {
+        first: () => dropdown,
+        isVisible: async () => true,
+        innerText: async () => `${state.ratio}\narrow_drop_down`,
+        click: async () => {
+          state.clicks++;
+        }
+      };
+      page.locator = (selector) => {
+        if (selector.includes('Aspect ratio')) return dropdown;
+        if (selector.includes('menuitemradio')) {
+          return {
+            filter: ({ hasText }) => {
+              const option = {
+                first: () => option,
+                click: async () => {
+                  if (!sticky) state.ratio = ['16:9', '9:16', '1:1'].find((r) => hasText.test(r));
+                }
+              };
+              return option;
+            }
+          };
+        }
+        return baseLocator(selector);
+      };
+      return { page, state };
+    };
+    const settings = { type: 'image', aspectRatio: '9:16', quality: 'standard', count: 1 };
+
+    // Farklı oran menüden seçilir, kalite kontrolü olmaması hata vermez
+    const changed = createDropdownPage();
+    await applySettingsOnPage(changed.page, settings, null);
+    assert.equal(changed.state.ratio, '9:16');
+
+    // Oran zaten seçiliyse menü açılmaz
+    const same = createDropdownPage();
+    await applySettingsOnPage(same.page, { ...settings, aspectRatio: '16:9' }, null);
+    assert.equal(same.state.clicks, 0);
+
+    // Oran değişmezse veya açıkça istenen kalite bulunamazsa üretim durur
+    await assert.rejects(
+      () => applySettingsOnPage(createDropdownPage({ sticky: true }).page, settings, null),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+    await assert.rejects(
+      () => applySettingsOnPage(createDropdownPage().page, { ...settings, quality: 'high' }, human),
+      (err) => err.code === 'UI_SETTING_FAILED'
+    );
+  });
+
   it('aborts runGeneration with UI_SETTING_FAILED before clickGenerateButton when agentMode or settings fail', async () => {
     const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-unit-flow-'));
     try {
