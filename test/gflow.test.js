@@ -2405,6 +2405,138 @@ describe('platform-aware clearing and fail-fast UI setting verification', () => 
     );
   });
 
+  it('supports new Flow slash-command UI (/image, /video) in setAgentMode and skips type radio when command pill is active', async () => {
+    const human = createHumanizer({ enabled: false });
+    const createSlashUiPage = ({ initialCmd = null } = {}) => {
+      let activeCmd = initialCmd;
+      let typedText = '';
+      const clicked = [];
+
+      const textboxLoc = createMockLocator({ visible: true, text: '' });
+      const agentSettingsLoc = {
+        first() { return this; },
+        async isVisible() { return !activeCmd; }
+      };
+      const removeCmdLoc = {
+        first() { return this; },
+        async isVisible() { return Boolean(activeCmd); },
+        async click() {
+          clicked.push(`remove:${activeCmd}`);
+          activeCmd = null;
+        }
+      };
+      const triggerLoc = {
+        first() { return this; },
+        async isVisible() { return Boolean(activeCmd); },
+        async click() { clicked.push('trigger'); }
+      };
+      const ratioRadio = createMockLocator({ visible: true, text: '16:9', attrs: { 'aria-checked': 'true' } });
+      const countRadio = createMockLocator({ visible: true, text: 'x1', attrs: { 'aria-checked': 'true' } });
+      const modelDropdownLoc = createMockLocator({ visible: true, text: 'Nano Banana 3' });
+
+      return {
+        _clicked: clicked,
+        _getActiveCmd: () => activeCmd,
+        keyboard: {
+          async press(key) {
+            if (key === 'Backspace') typedText = '';
+            if (key === 'Enter' && /^\/(image|video)$/i.test(typedText)) {
+              activeCmd = typedText.toLowerCase();
+              typedText = '';
+            }
+          },
+          async type(text) {
+            typedText += text;
+          }
+        },
+        locator(selector) {
+          if (selector.includes('right_panel_close') || selector.includes('Flow ajanı') || selector.includes('Flow agent')) {
+            return createMockLocator({ visible: false });
+          }
+          if (selector.includes('Agent settings') || selector.includes('Ajan ayarları')) {
+            return agentSettingsLoc;
+          }
+          if (selector.includes('Komutu kaldır') || selector.includes('Remove command')) {
+            return removeCmdLoc;
+          }
+          if (selector.includes('Ayarlar tetikleyicisi') || selector.includes('Settings trigger')) {
+            return triggerLoc;
+          }
+          if (selector.includes('role="textbox"')) {
+            return textboxLoc;
+          }
+          if (selector.includes('[role="option"]')) {
+            return {
+              filter({ hasText }) {
+                const candidate = typedText.trim();
+                const matches = candidate && (hasText instanceof RegExp ? hasText.test(candidate) : candidate.includes(String(hasText)));
+                if (!matches) return createMockLocator({ visible: false });
+                return createMockLocator({
+                  visible: true,
+                  text: candidate,
+                  onClick: () => {
+                    clicked.push(`option:${candidate}`);
+                    activeCmd = candidate.toLowerCase();
+                    typedText = '';
+                  }
+                });
+              }
+            };
+          }
+          if (selector.includes('Model ailesi') || selector.includes('Select model')) {
+            return modelDropdownLoc;
+          }
+          if (selector.includes('button[role="radio"]')) {
+            return {
+              filter({ hasText }) {
+                for (const rl of [ratioRadio, countRadio]) {
+                  if (hasText instanceof RegExp ? hasText.test(rl._state.text) : rl._state.text.includes(String(hasText))) {
+                    return rl;
+                  }
+                }
+                return createMockLocator({ visible: false });
+              }
+            };
+          }
+          return createMockLocator({ visible: false });
+        }
+      };
+    };
+
+    // 1) Direct image mode types /image, selects option, reveals Settings trigger
+    const imgPage = createSlashUiPage();
+    const resImg = await setAgentMode(imgPage, false, human, { type: 'image' });
+    assert.deepEqual(resImg, { found: true, agentMode: false });
+    assert.equal(imgPage._getActiveCmd(), '/image');
+    assert.ok(imgPage._clicked.includes('option:/image'));
+
+    // 2) applySettingsOnPage skips missing Resim/Video radio when command pill is active
+    await applySettingsOnPage(
+      imgPage,
+      {
+        type: 'image',
+        model: { id: 'nano-banana', displayName: 'Nano Banana', uiLabels: ['Nano Banana'] },
+        aspectRatio: '16:9',
+        count: 1
+      },
+      human
+    );
+
+    // 3) Switching to agent mode removes active command pill and restores Agent settings
+    const resAgent = await setAgentMode(imgPage, true, human, { type: 'image' });
+    assert.deepEqual(resAgent, { found: true, agentMode: true });
+    assert.equal(imgPage._getActiveCmd(), null);
+    assert.ok(imgPage._clicked.includes('remove:/image'));
+
+    // 4) Switching from /image to /video replaces the pill cleanly
+    const vidPage = createSlashUiPage({ initialCmd: '/image' });
+    const resVid = await setAgentMode(vidPage, false, human, { type: 'video' });
+    assert.deepEqual(resVid, { found: true, agentMode: false });
+    assert.equal(vidPage._getActiveCmd(), '/video');
+    assert.ok(vidPage._clicked.includes('remove:/image'));
+    assert.ok(vidPage._clicked.includes('option:/video'));
+  });
+
   it('aborts runGeneration with UI_SETTING_FAILED before clickGenerateButton when agentMode or settings fail', async () => {
     const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gflow-unit-flow-'));
     try {
