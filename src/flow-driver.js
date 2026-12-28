@@ -96,11 +96,20 @@ export async function dismissModals(page) {
       .evaluate(() => {
         const dialogs = [
           ...document.querySelectorAll(
-            '[role="dialog"], [role="alertdialog"], [aria-modal="true"], .mdc-dialog--open'
+            '[role="dialog"], [role="alertdialog"], [aria-modal="true"], .mdc-dialog--open, .cdk-overlay-pane'
           )
         ].filter((d) => {
           const rect = d.getBoundingClientRect();
-          return rect.width > 120 && rect.height > 80;
+          if (rect.width <= 120 || rect.height <= 80) return false;
+          if (d.classList.contains('cdk-overlay-pane')) {
+            // Yalnızca tanıtım/walkthrough veya duyuru kartlarını hedefle (ayar/dropdown menülerine dokunma)
+            const hasWalkthrough = Boolean(
+              document.querySelector('.walkthrough-click-shield') ||
+                /\b\d+\s*\/\s*\d+\b/.test(d.innerText || '')
+            );
+            return hasWalkthrough;
+          }
+          return true;
         });
 
         if (dialogs.length === 0) return false;
@@ -114,7 +123,16 @@ export async function dismissModals(page) {
           if (txt.includes('nano banana') && txt.includes('16:9')) continue;
 
           const btns = [...dlg.querySelectorAll('button, [role="button"]')];
-          for (const b of btns) {
+          // Önce "Atla / Skip / Kapat / Close" gibi kapatma butonlarını tercih et ("Sonraki" yerine)
+          const prioritized = [
+            ...btns.filter((b) =>
+              /^(atla|skip|kapat|close|bitti|done|anladım|got it|dismiss|şimdi değil|not now)$/i.test(
+                (b.innerText || b.getAttribute('aria-label') || '').trim()
+              )
+            ),
+            ...btns
+          ];
+          for (const b of prioritized) {
             const label = (b.innerText || b.getAttribute('aria-label') || '').trim();
             if (dismissPattern.test(label) || /^close$/i.test(b.innerText?.trim() || '')) {
               b.click();
@@ -138,6 +156,15 @@ function createUiSettingError(message, details = {}) {
   err.code = 'UI_SETTING_FAILED';
   err.details = details;
   return err;
+}
+
+async function pollUntil(check, timeoutMs, intervalMs = 150) {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await check())) {
+    if (Date.now() >= deadline) return false;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return true;
 }
 
 async function readToggleState(locator) {
@@ -168,7 +195,7 @@ async function readToggleState(locator) {
  * Varsayılan: enabled = false (Ajan modu KAPALI, doğrudan üretim).
  * --agent-mode verilirse enabled = true (Ajan modu AÇIK).
  */
-export async function setAgentMode(page, enabled = false, human = null) {
+export async function setAgentMode(page, enabled = false, human = null, { type = 'image' } = {}) {
   const click = async (loc) => (human ? human.clickLocator(page, loc) : loc.click());
   const expected = Boolean(enabled);
 
@@ -189,7 +216,7 @@ export async function setAgentMode(page, enabled = false, human = null) {
     }
   }
 
-  // 2) Alt çubuktaki "Flow ajanı" / "Flow agent" toggle butonunu bul
+  // 2) Eski arayüz: Alt çubuktaki "Flow ajanı" / "Flow agent" toggle butonunu bul
   const agentBtn = page
     .locator(
       'button[aria-label*="Flow ajanı" i], button[aria-label*="Flow agent" i], button[aria-pressed]:has-text("spark")'
@@ -216,6 +243,73 @@ export async function setAgentMode(page, enabled = false, human = null) {
       found: true,
       agentMode: rawAfter === 'true' ? true : rawAfter === 'false' ? false : null
     };
+  }
+
+  // 3) Yeni slash-komut arayüzü: "Agent settings" / "Komutu kaldır" (/image, /video)
+  const agentSettingsBtn = page
+    .locator('button[aria-label*="Agent settings" i], button[aria-label*="Ajan ayarları" i]')
+    .first();
+  const removeCmdBtn = page
+    .locator('button[aria-label*="Komutu kaldır" i], button[aria-label*="Remove command" i]')
+    .first();
+  const settingsTrigger = page
+    .locator('button[aria-label*="Ayarlar tetikleyicisi" i], button[aria-label*="Settings trigger" i]')
+    .first();
+
+  const hasNewAgentUi =
+    (await agentSettingsBtn.isVisible().catch(() => false)) ||
+    (await removeCmdBtn.isVisible().catch(() => false));
+
+  if (hasNewAgentUi) {
+    if (expected) {
+      if (await removeCmdBtn.isVisible().catch(() => false)) {
+        await click(removeCmdBtn).catch(() => {});
+        if (human) await human.pause(200, 380);
+        else await new Promise((r) => setTimeout(r, 300));
+      }
+      const inAgent = await pollUntil(
+        () => agentSettingsBtn.isVisible().catch(() => false),
+        2000
+      );
+      return { found: true, agentMode: inAgent };
+    }
+
+    // Doğrudan üretim modu: aktif eski komut varsa kaldır, ardından /image veya /video uygula
+    if (await removeCmdBtn.isVisible().catch(() => false)) {
+      await click(removeCmdBtn).catch(() => {});
+      if (human) await human.pause(180, 320);
+      else await new Promise((r) => setTimeout(r, 250));
+    }
+
+    const slashCmd = type === 'video' ? '/video' : '/image';
+    const textbox = page.locator('[role="textbox"], [contenteditable="true"]').first();
+    if (await textbox.isVisible().catch(() => false)) {
+      try {
+        await click(textbox);
+        await clearInputField(page, textbox);
+        await page.keyboard.type(slashCmd, { delay: human?.enabled ? 35 : 0 });
+        const option = page
+          .locator('[role="option"], [role="menuitem"]')
+          .filter({ hasText: new RegExp(escapeRegex(slashCmd), 'i') })
+          .first();
+        if (await pollUntil(() => option.isVisible().catch(() => false), 2000)) {
+          await click(option);
+        } else {
+          await page.keyboard.press('Enter');
+        }
+      } catch (cause) {
+        throw createUiSettingError(
+          `Doğrudan üretim komutu (${slashCmd}) seçilemedi: ${cause.message}`,
+          { setting: 'agentMode', expected, slashCmd, cause }
+        );
+      }
+    }
+
+    const directReady = await pollUntil(
+      () => settingsTrigger.isVisible().catch(() => false),
+      3500
+    );
+    return { found: true, agentMode: !directReady };
   }
 
   return { found: false, agentMode: false };
@@ -519,7 +613,7 @@ export async function runGeneration(spec) {
 
     // Agent Mode varsayılan KAPALI; sadece --agent-mode ile açılır
     onProgress(`Ajan modu ${agentMode ? 'açılıyor' : 'kapatılıyor'}...`);
-    const agentResult = await setAgentMode(conn.page, Boolean(agentMode), human);
+    const agentResult = await setAgentMode(conn.page, Boolean(agentMode), human, { type });
     if (!agentResult.found || agentResult.agentMode !== Boolean(agentMode)) {
       throw createUiSettingError(
         `Ajan modu doğrulanamadı (istenen: ${Boolean(agentMode)}, bulunan: ${agentResult.found}, durum: ${agentResult.agentMode}).`,
@@ -835,7 +929,20 @@ async function ensureWorkspaceOpen(page, human = null) {
     .isVisible()
     .catch(() => false);
 
-  if (inProject && hasPrompt) return;
+  if (inProject && hasPrompt) {
+    // Yeni projeler /chat/new sohbet görünümünde açılabiliyor; "Tüm medya" çalışma alanına geç
+    if (/\/project\/[^/]+\/chat\b/i.test(page.url())) {
+      const allMediaLink = page
+        .locator('a[href^="/project/"]')
+        .filter({ hasText: /tüm medya|all media/i })
+        .first();
+      if (await allMediaLink.isVisible().catch(() => false)) {
+        await click(allMediaLink).catch(() => {});
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+    return;
+  }
 
   // Güncel ana sayfada "Yeni proje" butonu "Projeler / Projects" sekmesinin altında
   const projTab = page
@@ -867,6 +974,17 @@ async function ensureWorkspaceOpen(page, human = null) {
     .first()
     .waitFor({ state: 'visible', timeout: 15_000 })
     .catch(() => {});
+
+  if (/\/project\/[^/]+\/chat\b/i.test(page.url())) {
+    const allMediaLink = page
+      .locator('a[href^="/project/"]')
+      .filter({ hasText: /tüm medya|all media/i })
+      .first();
+    if (await allMediaLink.isVisible().catch(() => false)) {
+      await click(allMediaLink).catch(() => {});
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  }
 }
 
 export async function applySettingsOnPage(
@@ -931,11 +1049,18 @@ export async function applySettingsOnPage(
   await wait(280, 520);
 
   try {
-    // 1) Tür seçimi: Resim / Image veya Video
+    // 1) Tür seçimi: Resim / Image veya Video (slash-komut modunda /image veya /video zaten türü seçer)
     if (type) {
       const typeRx = type === 'image' ? /resim|image/i : /video/i;
       const typeRadio = page.locator('button[role="radio"]').filter({ hasText: typeRx }).first();
-      await selectAndVerifyRadio(typeRadio, 'type', type);
+      const slashCmdActive = await page
+        .locator('button[aria-label*="Komutu kaldır" i], button[aria-label*="Remove command" i]')
+        .first()
+        .isVisible()
+        .catch(() => false);
+      if (!slashCmdActive || (await typeRadio.isVisible().catch(() => false))) {
+        await selectAndVerifyRadio(typeRadio, 'type', type);
+      }
     }
 
     // 2) En-boy oranı (16:9, 4:3, 1:1, 3:4, 9:16)

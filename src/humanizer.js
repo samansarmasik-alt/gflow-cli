@@ -120,7 +120,7 @@ export async function clearInputField(
   }
 }
 
-export function createHumanizer({ seed = null, enabled = true } = {}) {
+export function createHumanizer({ seed = null, enabled = true, platform = process.platform } = {}) {
   const resolvedSeed = normalizeSeed(seed);
   const rand = createPrng(resolvedSeed);
 
@@ -278,20 +278,20 @@ export function createHumanizer({ seed = null, enabled = true } = {}) {
    * Kısa metinlerde karakter karakter; uzun promptlarda doğal 2-5 karakterlik
    * akıcı gruplarla + noktalama/boşluk sonrası mikro duraksamalarla yazar.
    */
-  async function typeText(page, locator, text) {
+  async function typeText(page, locator, text, { platform: callPlatform = platform } = {}) {
     await clickLocator(page, locator);
 
     if (!enabled) {
-      await page.keyboard.press('Control+A').catch(() => {});
-      await page.keyboard.press('Backspace').catch(() => {});
-      await page.keyboard.insertText(text);
+      await clearInputField(page, locator, { platform: callPlatform });
+      await page.keyboard.insertText(String(text));
       return;
     }
 
     await sleep(bell(60, 140));
-    await page.keyboard.press('Control+A').catch(() => {});
-    await sleep(bell(40, 90));
-    await page.keyboard.press('Backspace').catch(() => {});
+    await clearInputField(page, locator, {
+      platform: callPlatform,
+      sleep: () => sleep(bell(40, 90))
+    });
     await sleep(bell(70, 160));
 
     // Ctrl+V hızında tek seferde yapıştır, ardından doğal bekleme
